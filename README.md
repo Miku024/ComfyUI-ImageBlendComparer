@@ -10,9 +10,9 @@ ComfyUI-ImageBlendComparer
 - 中英双语，跟随ComfyUI语言设置自动切换
 
 > ⚠️ 前置要求：**关闭 Nodes 2.0（Modern Node Design）**，否则预览面板空白失效，rgthree对比器同样有这个限制。App Builder模式不推荐使用。
-<img width="500" alt="image" src="https://github.com/user-attachments/assets/c6d0cf26-0dcc-42cd-a572-9d8b50363f13" />
+<img width="350" alt="image" src="https://github.com/user-attachments/assets/c6d0cf26-0dcc-42cd-a572-9d8b50363f13" />
 
-<img width="500" alt="image" src="https://github.com/user-attachments/assets/128a1469-7af7-41cc-877d-142a75300683" />
+<img width="350" alt="image" src="https://github.com/user-attachments/assets/128a1469-7af7-41cc-877d-142a75300683" />
 
 ## 📦 安装
 放到 ComfyUI `custom_nodes`，二选一
