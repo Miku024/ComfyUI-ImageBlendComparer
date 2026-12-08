@@ -1,0 +1,6 @@
+{
+  "ImageBlendComparer": {
+    "display_name": "Image Blend Comparer",
+    "description": "Two outputs of the same blend:\n1) image     -- the full blended image (A and B mixed by blend_factor / blend_mode);\n2) segmented -- split by the divider lines: even segments show A, odd segments show the blend, exactly as previewed.\nblend_factor / blend_mode update live in the preview; both outputs and the saved PNG share one set of formulas.\nCompare: move the mouse over the preview and the divider follows the cursor; click to pin it; it stays after the cursor leaves.\nEdit lines pins any number of dividers: the wheel rotates the floating line, click pins it, click an existing line to delete it; on exit choose save / discard / clear.\nThe two buttons at the bottom write the canvas straight to disk, no Queue needed:\n  - Save blend -- pure blend result;\n  - Save split -- segmented result with the divider lines drawn on top.\nThe save location comes from filename_prefix, same rules as the Save Image node: ComfyUI -> output/ComfyUI_00001_.png; sub/name -> output/sub/name_00001_.png; an absolute path is written as-is.\nThe node is freely resizable: the preview follows the node size, B's resolution is shown at the bottom."
+  }
+}
