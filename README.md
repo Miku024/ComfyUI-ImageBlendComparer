@@ -10,9 +10,10 @@ ComfyUI-ImageBlendComparer
 - 中英双语，跟随ComfyUI语言设置自动切换
 
 > ⚠️ 前置要求：**关闭 Nodes 2.0（Modern Node Design）**，否则预览面板空白失效，rgthree对比器同样有这个限制。App Builder模式不推荐使用。
-<img width="350" alt="image" src="https://github.com/user-attachments/assets/c6d0cf26-0dcc-42cd-a572-9d8b50363f13" />
+<img  height="550" alt="PixPin_2026-12-09_07-28-52" src="https://github.com/user-attachments/assets/a490e0e1-7a18-497c-8875-62d58421f4b2" />
+<img  height="550" alt="PixPin_2026-12-09_07-32-05" src="https://github.com/user-attachments/assets/8fbd92a5-ed2f-4e3d-8e3e-ff52f82d23b4" />
 
-<img width="350" alt="image" src="https://github.com/user-attachments/assets/128a1469-7af7-41cc-877d-142a75300683" />
+
 
 ## 📦 安装
 放到 ComfyUI `custom_nodes`，二选一
@@ -50,9 +51,8 @@ git clone https://github.com/Miku024/ComfyUI-ImageBlendComparer.git
 
 ## 🧩 使用流程
 连接image_a、image_b → 执行一次队列加载预览 → 调节混合参数、添加分割线 → 点击按钮保存；需要下游节点接收图像再入队执行。
-<img width="600" alt="image" src="https://github.com/user-attachments/assets/5e18d7eb-0ee4-4980-9bca-6331227a4b8a" />
 
-
+<img height="650" alt="PixPin_2026-12-09_07-33-12" src="https://github.com/user-attachments/assets/3fe1e2ff-4ffe-4bbc-acfd-ceae68187dea" />
 
 ## 🧪 支持混合模式
 normal、multiply、screen、overlay、darken、lighten、color-dodge、color-burn、hard-light、soft-light、difference、exclusion、add、subtract、hue、saturation、color、luminosity
