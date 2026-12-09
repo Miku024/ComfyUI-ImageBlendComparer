@@ -1,5 +1,6 @@
 ComfyUI-ImageBlendComparer
 固定尺寸图像对比 + 实时混合节点，交互风格参考 rgthree Image Comparer
+<img width="1658" height="1006" alt="PixPin_2026-12-09_08-16-06" src="https://github.com/user-attachments/assets/1c9c7798-b9ed-4268-985d-7a8ee9ee73f0" />
 
 ## ✨ 功能简介
 - 图像对比：鼠标划过生成分割线，单击锁定分割线
