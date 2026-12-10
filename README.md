@@ -3,7 +3,7 @@
 
  **总共两个节点：**
  
-💡 **fufu ImageBlend Comparer(ViewOnly)：** 缝合了图像混合节点和图像对比节点并在此基础上增加了旁路存图和可实时调整透明度的滑块。
+💡 **fufu ImageBlend Comparer(ViewOnly)：** 融合了图像混合节点和图像对比节点并在此基础上增加了旁路存图和可实时调整透明度的滑块。
 
 💡 **fufu ImageBlend Comparer：** 综合节点，在fufu ImageBlend Comparer(ViewOnly)的基础上加上一个编辑功能——使用多条可以360°旋转的分割线分割图像。可以快速实现以下效果：
 
