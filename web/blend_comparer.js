@@ -1,124 +1,46 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
+// 纯函数都搬到了 ./lib/ 下，这个文件只负责节点本身的生命周期：
+// 建节点 → 装控件 → 画预览 → 处理鼠标 / 滚轮 → 处理执行结果 → 保存。
+// 注意 "../../scripts/app.js" 的层数不是随便写的：ComfyUI 没有 importmap，
+// 靠的是扩展被挂在 /extensions/<name>/<file>，往上退两层正好到站点根的 /scripts/app.js。
+// 所以本文件（直接在 web/ 下）用 `../../`，lib/ 里的文件要多退一层，用 `../../../`。
+import { tx, modeLabel } from "./lib/i18n.js";
+import { cssMode, paintSegmented, modeKey } from "./lib/composite.js";
+import { ensureWheelBinding } from "./lib/wheel.js";
+import {
+  clamp01, wrapAng, lineGeom, xThroughPoint, distToLine, clipLineToRect,
+} from "./lib/geo.js";
+import {
+  LINE_COLOR_PROP, LINE_COLOR_DEFAULT, LINE_ALPHA_PROP, LINE_ALPHA_DEFAULT,
+  SPLIT_LINE_W, SPLIT_LINE_HOT, LEGACY_STYLE_PROPS,
+  normHexColor, normAlpha, nodeLineRgba, uiTheme,
+} from "./lib/style.js";
+import { SEG_H, INFO_H, rowGeom, slotAt, drawPills } from "./lib/ui.js";
+
 const TARGET = "ImageBlendComparer";
+// 仅查看版：同一个预览与交互，但只有 image 一个输出、只有一个保存按钮、没有编辑分割线。
+// 两个节点共用这一份前端代码，差异集中在下面的 isViewer 分支里。
+const VIEWER = "ImageBlendComparerViewer";
 
 const NODE_W = 340;
 const NODE_H = 630;
 
-// ---------------------------------------------------------------- 语言
-// 节点名 / 说明走 ComfyUI 官方的 i18n（locales/<lang>/nodeDefs.json），
-// 跟着「设置 → Comfy → 语言」走，那一项的默认值是「自动检测浏览器语言」，也就是跟随系统。
-// 画在画布上的按钮和提示前端翻不到（自定义前端组件的 i18n 还没开放），这里自己判断一次再查字典。
-const I18N = {
-  en: {
-    saveBlend: "Save blend",
-    saveSplit: "Save split",
-    editLines: "Edit lines",
-    saveExit: "Save & exit",
-    discardExit: "Discard",
-    clearExit: "Clear",
-    menuProps: "Save path / line style…",
-    emptyPreview: "Queue once to preview",
-    needQueue: "Queue once to get an image",
-    savingSplit: "Saving (with lines)…",
-    savingBlend: "Saving blended image…",
-    saved: "Saved {name}",
-    saveFailed: "Save failed: {msg}",
-    encodeFailed: "Canvas export failed (image too large?)",
-    lineWidth: "Line width {w} px",
-    colorEditOnly: "Line color only affects lines drawn in edit mode",
-    widthEditOnly: "Line width only affects lines drawn in edit mode",
-  },
-  zh: {
-    saveBlend: "保存混合图像",
-    saveSplit: "保存混合分割图像",
-    editLines: "编辑分割线",
-    saveExit: "保存并退出",
-    discardExit: "不保存退出",
-    clearExit: "清除并退出",
-    menuProps: "保存路径 / 线条样式…",
-    emptyPreview: "Queue 一次后显示",
-    needQueue: "先 Queue 一次拿到图片",
-    savingSplit: "正在保存（含分割线）…",
-    savingBlend: "正在保存（混合图像）…",
-    saved: "已保存 {name}",
-    saveFailed: "保存失败：{msg}",
-    encodeFailed: "画布转码失败（图片可能过大）",
-    lineWidth: "分割线粗细 {w} px",
-    colorEditOnly: "线色只作用于编辑模式新拉的线",
-    widthEditOnly: "线宽只作用于编辑模式新拉的线",
-  },
-};
-
-// ComfyUI 把语言选择存在 Comfy.Locale 里，值就是语言代码（"en" / "zh" / "zh-TW" …）；
-// 有的版本还允许 "auto"（自动检测浏览器语言），猜不出来时才退到 navigator / <html lang>。
-function rawLocale() {
-  try {
-    const ui = app && app.ui;
-    const v =
-      ui && ui.settings && ui.settings.getSettingValue
-        ? ui.settings.getSettingValue("Comfy.Locale")
-        : null;
-    if (typeof v === "string" && v.trim()) return v.trim();
-  } catch (e) {
-    /* 老前端没有这项设置，往下退 */
-  }
-  try {
-    const v = localStorage.getItem("Comfy.Settings.Comfy.Locale");
-    if (v) return String(v).replace(/^"|"$/g, "");
-  } catch (e) {
-    /* 隐私模式下 localStorage 会抛错 */
-  }
-  return "";
-}
-
-function resolveLang(raw) {
-  const s = String(raw || "").toLowerCase();
-  if (s && s !== "auto") return s.startsWith("zh") ? "zh" : "en";
-  // 设置里是 auto（或读不到设置）时，和前端一样看浏览器/系统语言
-  const langs = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language]) || [];
-  for (const l of langs) {
-    const v = String(l || "").toLowerCase();
-    if (v) return v.startsWith("zh") ? "zh" : "en";
-  }
-  try {
-    const v = String((document.documentElement && document.documentElement.lang) || "").toLowerCase();
-    if (v) return v.startsWith("zh") ? "zh" : "en";
-  } catch (e) {
-    /* ignore */
-  }
-  return "en";
-}
-
-// 切语言时前端会重载节点定义并刷新当前工作流，画布文字下一帧就能读到新语言；
-// 加个 0.5s 缓存只是为了别每帧都去读一次设置对象。
-let ibcLangCache = { at: -1e9, lang: "en" };
-function currentLang() {
-  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-  if (now - ibcLangCache.at < 500) return ibcLangCache.lang;
-  const lang = resolveLang(rawLocale());
-  ibcLangCache = { at: now, lang };
-  return lang;
-}
-
-// {name} 这种占位符在调用处替换，语序不同的语言也不用在外面拼字符串
-function tx(key, vars) {
-  const dict = I18N[currentLang()] || I18N.en;
-  let s = dict[key];
-  if (typeof s !== "string") {
-    s = typeof I18N.en[key] === "string" ? I18N.en[key] : String(key);
-  }
-  if (vars) {
-    s = s.replace(/\{(\w+)\}/g, (m, k) => (vars[k] === undefined ? m : String(vars[k])));
-  }
-  return s;
-}
-
+// 旧版 output_lines 的两个中文值：只在「识别旧工作流」时用到，见 normOutputLines
 const OUT_VALUES = ["带线条输出", "隐藏线条输出"];
 
+// output_lines 现在存机器值（with_lines / hidden_lines），不再把中文当协议。
+// 旧工作流里存的是中文，加载时必须换掉：这个值会跟着 prompt 一起提交，
+// 后端的 combo 只认机器值，不然报 "Value not in list" 直接不给跑。
+function normOutputLines(v) {
+  const s = String(v ?? "").trim();
+  if (s === "hidden_lines" || s === OUT_VALUES[1]) return "hidden_lines";
+  return "with_lines";
+}
+
 // 底部两个按钮：点击即落盘，不经过 Queue
-//   mark = true 的那个会把分割线本身（黑线）一起烤进图片
+//   mark = true 的那个会把分割线本身一起烤进图片
 // 文字在绘制时才取，切语言后不用重建这两个对象
 const SAVE_SLOTS = [
   { get label() { return tx("saveBlend"); }, withLines: false, mark: false },
@@ -126,28 +48,6 @@ const SAVE_SLOTS = [
 ];
 const SAVE_GAP = 260;   // 两个入口（widget.mouse / onMouseDown）双触发去抖
 
-const LINE_W_PROP = "line_width";  // 分割线粗细（输出像素），存在节点属性里
-const LINE_W_DEFAULT = 3;
-const LINE_W_MIN = 1;
-const LINE_W_MAX = 24;
-
-const LINE_COLOR_PROP = "line_color";        // 分割线颜色，"#rrggbb"
-const LINE_COLOR_DEFAULT = "#000000";
-const LINE_FEATHER_PROP = "line_feather";    // 切段边缘羽化半径（输出像素）
-const LINE_FEATHER_DEFAULT = 0;
-const LINE_FEATHER_MAX = 64;
-
-// 查看模式（普通模式）那条跟随光标的线是「固定样式」：1px 灰色实线，
-// 不跟 line_width / line_color 走 —— 那两项只管编辑模式里拉出来的线。
-const NORMAL_LINE_W = 1;
-const NORMAL_LINE_HEX = "#808080";                  // 灰：亮底暗底都看得见
-const NORMAL_LINE_COLOR = "rgba(128,128,128,0.9)";  // 屏幕上稍微透一点，别抢画面
-
-const SEG_H = 20;   // 与 ComfyUI 默认 widget 行高一致
-const SEG_X = 10;   // 左右各留 10px，和 blend_factor / blend_mode 对齐
-const PILL_GAP = 4; // 一行多个按钮时的间隙
-
-const INFO_H = 17;        // 底部尺寸文字占高
 const PREFIX_PROP = "filename_prefix";  // 保存路径存在 node.properties 里
 const PREFIX_DEFAULT = "ComfyUI";       // 路径为空时的兜底值
 const RESIZE_GRAB = 20;   // 右下角缩放判定范围（框架原生 resizeHandleSize = 15）
@@ -158,27 +58,7 @@ const ROT_STEP = 5;       // 滚轮每格旋转角度（度）
 const HIT_PX = 6;         // 命中已有分割线的像素距离
 const LIVE_GAP = 6;       // 固定一条线后，鼠标要移动多远浮动线才重新出现
 
-const CSS_MODES = new Set([
-  "normal", "multiply", "screen", "overlay", "darken", "lighten",
-  "color-dodge", "color-burn", "hard-light", "soft-light",
-  "difference", "exclusion", "hue", "saturation", "color", "luminosity",
-]);
-
-function modeKey(label) {
-  const raw = String(label ?? "normal").trim();
-  return raw.split(/\s+/).pop().toLowerCase();
-}
-
-function cssMode(label) {
-  const key = modeKey(label);
-  if (key === "normal") return "source-over";
-  if (CSS_MODES.has(key)) return key;
-  if (key === "add") return "plus-lighter";
-  // subtract 不是 canvas 的 composite op，paintSegmented 里走逐像素实现
-  if (key === "subtract") return "subtract";
-  return "source-over";
-}
-
+// 后端执行完回传的图片信息 → 可以 <img src> 的地址
 function viewUrl(info) {
   if (!info || !info.filename) return "";
   const q = new URLSearchParams({
@@ -189,450 +69,15 @@ function viewUrl(info) {
   return api.apiURL("/view?" + q.toString());
 }
 
-function clamp01(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return 0.5;
-  return Math.min(1, Math.max(0, n));
-}
-
-// ---------------------------------------------------------------- 颜色工具
-// 属性面板里颜色就是一个文本框，这里把各种写法都收成 "#rrggbb"
-function normHexColor(v) {
-  const s = String(v ?? "").trim();
-  if (/^#[0-9a-f]{6}$/i.test(s)) return s.toLowerCase();
-  if (/^#[0-9a-f]{3}$/i.test(s)) {
-    return "#" + s.slice(1).split("").map((c) => c + c).join("").toLowerCase();
-  }
-  if (/^[0-9a-f]{6}$/i.test(s)) return "#" + s.toLowerCase();
-  if (/^[0-9a-f]{3}$/i.test(s)) {
-    return "#" + s.split("").map((c) => c + c).join("").toLowerCase();
-  }
-  return LINE_COLOR_DEFAULT;
-}
-
-function hexToRgb(hex) {
-  const s = normHexColor(hex);
-  return {
-    r: parseInt(s.slice(1, 3), 16),
-    g: parseInt(s.slice(3, 5), 16),
-    b: parseInt(s.slice(5, 7), 16),
-  };
-}
-
-// 给颜色套一个透明度，hex 和 "rgb(...)" 都吃
-function withAlpha(color, a) {
-  const s = String(color || "").trim();
-  if (s.startsWith("#")) {
-    const { r, g, b } = hexToRgb(s);
-    return `rgba(${r},${g},${b},${a})`;
-  }
-  const m = s.match(/^rgba?\(([^)]+)\)$/i);
-  if (m) {
-    const p = m[1].split(",").map((x) => x.trim());
-    const r = Number(p[0]) || 0;
-    const g = Number(p[1]) || 0;
-    const b = Number(p[2]) || 0;
-    return `rgba(${r},${g},${b},${a})`;
-  }
-  return `rgba(0,0,0,${a})`;
-}
-
-// 角度规整到 (-180, 180]，滚轮转够一圈就接着往下转，没有硬上限
-function wrapAng(v) {
-  let a = Number(v);
-  if (!Number.isFinite(a)) a = 0;
-  a = ((a + 180) % 360 + 360) % 360;
-  return a - 180;
-}
-
-// 圆角矩形路径
-function rr(ctx, x, y, w, h, r) {
-  const rad = Math.max(0, Math.min(r, h / 2, w / 2));
-  ctx.beginPath();
-  ctx.moveTo(x + rad, y);
-  ctx.lineTo(x + w - rad, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
-  ctx.lineTo(x + w, y + h - rad);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
-  ctx.lineTo(x + rad, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
-  ctx.lineTo(x, y + rad);
-  ctx.quadraticCurveTo(x, y, x + rad, y);
-  ctx.closePath();
-}
-
-// ---------------------------------------------------------------- 主题色
-// 按钮 / 提示文字以前写死成 #1d1d1d / #7d838c，和深色节点背景几乎一个亮度，字看不清。
-// 现在直接用 LiteGraph.WIDGET_* —— 也就是官方 widget 自己用的那组颜色，
-// 主题一切换（含浅色）前端会改这几个变量，节点不用自己维护两套配色。
-// 万一某个版本没有这几个变量，才退回「节点底色 + 文字色按比例混」的老办法。
-function safeHex(v, fb) {
-  const s = String(v || "").trim();
-  if (/^#[0-9a-f]{6}$/i.test(s)) return s;
-  if (/^#[0-9a-f]{3}$/i.test(s)) {
-    return "#" + s.slice(1).split("").map((c) => c + c).join("");
-  }
-  return fb;
-}
-
-function mixHex(a, b, t) {
-  const x = hexToRgb(a);
-  const y = hexToRgb(b);
-  const m = (u, v) => Math.round(u + (v - u) * t);
-  return `rgb(${m(x.r, y.r)},${m(x.g, y.g)},${m(x.b, y.b)})`;
-}
-
-function uiTheme(node) {
-  const L = typeof LiteGraph !== "undefined" ? LiteGraph : {};
-  const bg = safeHex(
-    node && node.bgcolor ? node.bgcolor : L.NODE_DEFAULT_BGCOLOR,
-    "#353535"
-  );
-  const fg = safeHex(L.NODE_TEXT_COLOR, "#dddddd");
-  // 底色 / 文字色直接复用官方 widget 的那三个变量（LiteGraph.WIDGET_*），
-  // 也就是 ComfyUI 自己画按钮和输入框用的同一套：深色主题是 #222 底 + #DDD 字，
-  // 浅色主题前端会把它们换成浅底深字，两边都不用自己按比例混，对比度和原生控件一致。
-  const widgetBg = safeHex(L.WIDGET_BGCOLOR, "");
-  const widgetFg = safeHex(L.WIDGET_TEXT_COLOR, "");
-  // 描边用官方 widget 的 outline 灰（深色主题 #666），和 slider / combo 那一圈边框同色；
-  // 一定是 6 位 hex（fallback 也走 hex），后面混出 hover 用的亮一档的灰。
-  const outline = safeHex(L.WIDGET_OUTLINE_COLOR, "#666");
-  return {
-    fill: widgetBg || mixHex(bg, fg, 0.10),
-    text: widgetFg || mixHex(bg, fg, 0.92),
-    muted: safeHex(L.WIDGET_SECONDARY_TEXT_COLOR, "") || mixHex(bg, fg, 0.55),
-    stroke: outline,
-    strokeHi: mixHex(outline, fg, 0.55),
-  };
-}
-
-// 与 slider / combo 严格等宽的可用区
-function rowGeom(node) {
-  const maxW = Math.max(40, node.size[0] - SEG_X * 2);
-  const ref = (node.widgets || []).find((w) => w && w.name === "blend_mode");
-  let w = maxW;
-  if (ref && typeof ref.width === "number" && ref.width > 0) {
-    w = Math.min(ref.width, maxW);
-  }
-  return { x: SEG_X, w, h: SEG_H - 2 };
-}
-
-// 一行 n 个等宽按钮：第 k 个的 x / 宽度
-function pillBox(g, k, n) {
-  const gap = n > 1 ? PILL_GAP : 0;
-  const w = (g.w - gap * (n - 1)) / n;
-  return { x: g.x + k * (w + gap), w };
-}
-
-// 点在 n 等分里的第几格
-function slotAt(x, gx, gw, n) {
-  return Math.min(n - 1, Math.max(0, Math.floor((x - gx) / (gw / n))));
-}
-
-function drawPills(ctx, g, top, h, items) {
-  const n = items.length;
-  items.forEach((it, k) => {
-    const b = pillBox(g, k, n);
-    rr(ctx, b.x, top, b.w, h, 6);
-    ctx.fillStyle = it.fill;
-    ctx.fill();
-    // 一圈灰色描边，和 combo / slider 的边框同一色（光标压上去时亮一档）
-    ctx.strokeStyle = (it.hover && it.strokeHi) || it.stroke;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-
-    ctx.fillStyle = it.color;
-    if (it.meta) {
-      // 右侧小字（当前线宽），主文字让出右边这一小块
-      const room = it.swatch ? 40 : 26;
-      ctx.fillText(it.label, b.x + (b.w - room) / 2, top + h / 2 + 0.5, Math.max(20, b.w - room - 6));
-      ctx.save();
-      ctx.font = "10px sans-serif";
-      ctx.textAlign = "right";
-      ctx.fillStyle = it.metaColor || "#8b8b8b";
-      ctx.fillText(it.meta, b.x + b.w - 6, top + h / 2 + 0.5);
-      if (it.swatch) {
-        // 线色的小色块：颜色只能在属性面板里改，这里给个即时反馈
-        const tw = ctx.measureText(it.meta).width;
-        rr(ctx, b.x + b.w - 6 - tw - 11, top + h / 2 - 4, 8, 8, 2);
-        ctx.fillStyle = it.swatch;
-        ctx.fill();
-        ctx.strokeStyle = it.swatchStroke || it.stroke;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      }
-      ctx.restore();
-    } else {
-      // 英文标签比中文长，给一个宽度上限，超了就让 canvas 横向压一点，不往隔壁按钮上溢
-      ctx.fillText(it.label, b.x + b.w / 2, top + h / 2 + 0.5, Math.max(12, b.w - 8));
-    }
-  });
-}
-
-// 一条分割线由「法线方向的偏移」+「角度」确定，没有 tan 奇点，任意角度都成立。
-// x = 0.5 表示穿过画面中心；ang = 0 是竖线，可以一直转下去。
-function lineGeom(l, f) {
-  const A = ((Number(l.ang) || 0) * Math.PI) / 180;
-  const n = { x: Math.cos(A), y: -Math.sin(A) };   // 法线
-  const d = { x: Math.sin(A), y: Math.cos(A) };    // 方向
-  const cx = f.x + f.w / 2;
-  const cy = f.y + f.h / 2;
-  const s = (Number(l.x) - 0.5) * f.w;
-  return { p0: { x: cx + n.x * s, y: cy + n.y * s }, d, n, A };
-}
-
-// 让指定角度的线正好穿过光标，反推归一化位置
-function xThroughPoint(pos, f, ang) {
-  const A = ((Number(ang) || 0) * Math.PI) / 180;
-  const n = { x: Math.cos(A), y: -Math.sin(A) };
-  const s = (pos[0] - (f.x + f.w / 2)) * n.x + (pos[1] - (f.y + f.h / 2)) * n.y;
-  const x = 0.5 + s / f.w;
-  return Math.min(5, Math.max(-4, x));
-}
-
-// 点到直线的垂直距离
-function distToLine(pos, g) {
-  return Math.abs((pos[0] - g.p0.x) * g.n.x + (pos[1] - g.p0.y) * g.n.y);
-}
-
-// 直线与矩形求交（Liang-Barsky），返回可见线段或 null
-function clipLineToRect(g, r) {
-  const { p0, d } = g;
-  let t0 = -Infinity;
-  let t1 = Infinity;
-  const p = [-d.x, d.x, -d.y, d.y];
-  const q = [p0.x - r.x, r.x + r.w - p0.x, p0.y - r.y, r.y + r.h - p0.y];
-
-  for (let i = 0; i < 4; i++) {
-    if (Math.abs(p[i]) < 1e-9) {
-      if (q[i] < 0) return null;
-    } else {
-      const t = q[i] / p[i];
-      if (p[i] < 0) { if (t > t0) t0 = t; }
-      else if (t < t1) t1 = t;
-    }
-  }
-  if (t0 > t1) return null;
-  return [
-    p0.x + t0 * d.x, p0.y + t0 * d.y,
-    p0.x + t1 * d.x, p0.y + t1 * d.y,
-  ];
-}
-
-// ---------------------------------------------------------------- 切段合成
-// 预览和存图共用这一个函数，保证所见即所得。
-// 调用前 ctx 里已经画好了 A；(ox, oy, ow, oh) 是图片在 ctx 里的位置和尺寸。
-// feather = 0 走硬裁剪（快）；> 0 时把切段蒙版模糊一次，得到软边过渡。
-const ibcScratch = {
-  mask: null, soft: null, blend: null, subA: null, subB: null, subOut: null,
-};
-
-function ibcScratchCanvas(key, w, h) {
-  let cv = ibcScratch[key];
-  if (!cv) {
-    cv = document.createElement("canvas");
-    ibcScratch[key] = cv;
-  }
-  if (cv.width !== w || cv.height !== h) {
-    cv.width = w;
-    cv.height = h;
-  } else {
-    cv.getContext("2d").clearRect(0, 0, w, h);
-  }
-  return cv;
-}
-
-// canvas 没有 subtract 这个 composite 操作（cssMode 以前拿 difference 顶着，
-// 所以预览和存图 / image 输出对不上）。这里按逐像素公式算：
-//   out = a - α·(mask)·min(a, b)
-// 它和 nodes.py 的 clip(a - b) 再按 α 线性插值是同一个式子（测试里差 < 2e-16），
-// 蒙版透明度直接折进 α，羽化边缘也能平滑过渡。预览和存图走的是同一条路径。
-function paintSubtract(ctx, ox, oy, ow, oh, A, layer, alpha) {
-  const w = Math.max(1, layer.width);
-  const h = Math.max(1, layer.height);
-  if (!A) return false;
-  if (w * h > 64_000_000) return false;   // 极端大图别硬算，退回近似
-
-  const ac = ibcScratchCanvas("subA", w, h).getContext("2d");
-  ac.drawImage(A, 0, 0, w, h);
-  const lc = layer.getContext("2d");
-  const oc = ibcScratchCanvas("subOut", w, h).getContext("2d");
-
-  const step = 512;                        // 分块，避免两张整图 ImageData
-  for (let y = 0; y < h; y += step) {
-    const bh = Math.min(step, h - y);
-    const ad = ac.getImageData(0, y, w, bh);
-    const bd = lc.getImageData(0, y, w, bh);
-    const pa = ad.data;
-    const pb = bd.data;
-    for (let i = 0; i < pa.length; i += 4) {
-      const k = alpha * (pb[i + 3] / 255);
-      if (k <= 0) continue;                // 蒙版外：保留 A 原样
-      for (let c = 0; c < 3; c++) {
-        const av = pa[i + c];
-        const bv = pb[i + c];
-        pa[i + c] = av - k * (av < bv ? av : bv);
-      }
-      pa[i + 3] = 255;
-    }
-    oc.putImageData(ad, 0, y);
-  }
-
-  ctx.drawImage(ibcScratch.subOut, ox, oy, ow, oh);
-  return true;
-}
-
-function paintSegmented(ctx, ox, oy, ow, oh, lines, A, B, par, feather) {
-  if (!B) return;
-
-  const f = { x: 0, y: 0, w: ow, h: oh };
-  const bw = Math.max(1, Math.round(ow));
-  const bh = Math.max(1, Math.round(oh));
-
-  // 没有线：整幅叠加
-  if (!lines.length) {
-    if (par.mode === "subtract") {
-      const layer = ibcScratchCanvas("subB", bw, bh);
-      layer.getContext("2d").drawImage(B, 0, 0, bw, bh);
-      if (paintSubtract(ctx, ox, oy, ow, oh, A, layer, par.alpha)) return;
-    }
-    ctx.save();
-    // subtract 是逐像素算的，canvas 没有对应 op；极端大图退化时才用 difference 近似
-    ctx.globalCompositeOperation = par.mode === "subtract" ? "difference" : par.mode;
-    ctx.globalAlpha = par.alpha;
-    ctx.drawImage(B, ox, oy, ow, oh);
-    ctx.restore();
-    return;
-  }
-
-  const L = (ow + oh) * 4;
-  const buildPath = (c) => {
-    c.beginPath();
-    for (const l of lines) {
-      const g = lineGeom(l, f);
-      const ax = g.p0.x - g.d.x * L;
-      const ay = g.p0.y - g.d.y * L;
-      const bx = g.p0.x + g.d.x * L;
-      const by = g.p0.y + g.d.y * L;
-      c.moveTo(ax, ay);
-      c.lineTo(bx, by);
-      c.lineTo(bx + g.n.x * L, by + g.n.y * L);
-      c.lineTo(ax + g.n.x * L, ay + g.n.y * L);
-      c.closePath();
-    }
-  };
-
-  const ff = Math.max(0, Number(feather) || 0);
-  if (ff < 0.05) {
-    // subtract 需要拿到「被蒙版切过」的 B，再逐像素算，不能直接走 composite op
-    if (par.mode === "subtract") {
-      const layer = ibcScratchCanvas("subB", bw, bh);
-      const lctx = layer.getContext("2d");
-      lctx.save();
-      buildPath(lctx);
-      lctx.clip("evenodd");
-      lctx.drawImage(B, 0, 0, bw, bh);
-      lctx.restore();
-      if (paintSubtract(ctx, ox, oy, ow, oh, A, layer, par.alpha)) return;
-    }
-    // 和以前完全一致的 even-odd 半平面硬切
-    ctx.save();
-    ctx.translate(ox, oy);
-    buildPath(ctx);
-    ctx.clip("evenodd");
-    ctx.globalCompositeOperation = par.mode === "subtract" ? "difference" : par.mode;
-    ctx.globalAlpha = par.alpha;
-    ctx.drawImage(B, 0, 0, ow, oh);
-    ctx.restore();
-    return;
-  }
-
-  // 羽化：白蒙版 → 高斯模糊 → 直接当 B 的 alpha 用。
-  // 蒙版画布四周要往外扩一圈，否则贴着画布边缘的那段会被模糊吃掉一条边。
-  const pad = Math.ceil(ff * 2) + 2;
-  const mw = bw + pad * 2;
-  const mh = bh + pad * 2;
-
-  const mk = ibcScratchCanvas("mask", mw, mh);
-  const mc = mk.getContext("2d");
-  mc.save();
-  mc.translate(pad, pad);
-  buildPath(mc);
-  mc.fillStyle = "#fff";
-  mc.fill("evenodd");
-  mc.restore();
-
-  const soft = ibcScratchCanvas("soft", mw, mh);
-  const sc = soft.getContext("2d");
-  sc.filter = `blur(${ff}px)`;
-  sc.drawImage(mk, 0, 0);
-  sc.filter = "none";
-
-  const bc = ibcScratchCanvas("blend", bw, bh);
-  const bctx = bc.getContext("2d");
-  bctx.drawImage(B, 0, 0, bw, bh);
-  bctx.globalCompositeOperation = "destination-in";
-  bctx.drawImage(soft, -pad, -pad);
-  bctx.globalCompositeOperation = "source-over";
-
-  if (par.mode === "subtract" && paintSubtract(ctx, ox, oy, ow, oh, A, bc, par.alpha)) {
-    return;
-  }
-
-  ctx.save();
-  ctx.globalCompositeOperation = par.mode === "subtract" ? "difference" : par.mode;
-  ctx.globalAlpha = par.alpha;
-  ctx.drawImage(bc, ox, oy, ow, oh);
-  ctx.restore();
-}
-
-// 编辑模式下滚轮要改角度，不能让它缩放画布。
-// 各版本前端对 node.onMouseWheel 的调用时机不一致，这里直接在 window 上捕获，
-// 命中检测自己做，处理完就掐掉事件传播。Ctrl + 滚轮仍然放行（照常缩放）。
-let ibcWheelBound = false;
-
-function ensureWheelBinding() {
-  if (ibcWheelBound) return;
-  ibcWheelBound = true;
-
-  window.addEventListener("wheel", (e) => {
-    if (e.ctrlKey) return;
-
-    const c = app.canvas;
-    const g = c && c.graph;
-    if (!g || !g._nodes || !g._nodes.length) return;
-
-    let p = null;
-    try {
-      if (typeof c.convertEventToCanvasOffset === "function") {
-        p = c.convertEventToCanvasOffset(e);
-      }
-    } catch (err) { p = null; }
-    if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) p = c.graph_mouse;
-    if (!p) return;
-
-    // 取最上层命中的节点（_nodes 顺序即层级顺序）
-    let target = null;
-    for (const n of g._nodes) {
-      if (!n || typeof n._ibcWheel !== "function") continue;
-      if (p[0] >= n.pos[0] && p[0] <= n.pos[0] + n.size[0] &&
-          p[1] >= n.pos[1] && p[1] <= n.pos[1] + n.size[1]) {
-        target = n;
-      }
-    }
-    if (!target || !target._ibcWheel(e, p)) return;
-
-    e.preventDefault();
-    e.stopPropagation();
-  }, { passive: false, capture: true });
-}
-
 app.registerExtension({
   name: "ImageBlendComparer.LivePreview",
 
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== TARGET) return;
+    if (nodeData.name !== TARGET && nodeData.name !== VIEWER) return;
     ensureWheelBinding();
+
+    // true = 仅查看版：跳过编辑分割线、只留第一个保存按钮、节点矮一行
+    const isViewer = nodeData.name === VIEWER;
 
     // -------------------------------------------------- 创建
     const onNodeCreated = nodeType.prototype.onNodeCreated;
@@ -651,7 +96,7 @@ app.registerExtension({
       const st = (node._ibc = {
         imgA,
         imgB,
-        lines: [],                                        // 已固定的线 [{x, ang, w, c}]
+        lines: [],                                        // 已固定的线 [{x, ang}]
         live: { on: false, x: 0.5, ang: 0, pinned: false }, // 跟随鼠标的浮动线
         snapshot: null,     // 进编辑模式时的快照，用于「不保存退出」
         alpha: 0.5,
@@ -661,27 +106,19 @@ app.registerExtension({
         delHit: -1,         // 编辑模式下光标悬停到的已有线（点击即删除）
         keepPinned: false,  // 固定住的线被鼠标移出过，下次移入时解除固定
         notice: null,       // 底部信息条临时提示（保存结果等）
-        lineW: LINE_W_DEFAULT, // 分割线烤进图片时的粗细（原图像素），滚轮可调
-        lineColor: LINE_COLOR_DEFAULT, // 分割线颜色（属性 line_color）
-        feather: LINE_FEATHER_DEFAULT, // 切段边缘羽化半径（属性 line_feather）
-        hoverSave: -1,      // 光标停在哪颗保存按钮上（0 / 1 / -1）
       });
 
       let outRef = null;
       let editRef = null;
       let lastRowTs = 0;
 
+      // 仅查看版只有「保存混合图像」：没有 segmented 输出，也就没有切段图可存
+      const saveSlots = isViewer ? SAVE_SLOTS.slice(0, 1) : SAVE_SLOTS;
+
       // ---------------------------------------------- 分割线数据
-      // 每条线带上「拉出来那一刻」的线色 / 线宽（输出像素），
-      // 这样编辑模式退出后，查看模式里看到的还是当时定下来的样子。
-      const copyLines = (src) =>
-        src.map((l) => {
-          const o = { x: l.x, ang: l.ang };
-          const w = Number(l.w);
-          if (Number.isFinite(w)) o.w = w;
-          if (typeof l.c === "string" && l.c) o.c = l.c;
-          return o;
-        });
+      // 线只有几何：位置 + 角度。样式是全局固定的，不随线存。
+      // （旧工作流里可能还带着 w / c，读的时候直接丢掉，见 bindLines）
+      const copyLines = (src) => src.map((l) => ({ x: l.x, ang: l.ang }));
 
       // 把当前线写进后端参数，segmented 输出才能按同样的方式切段。
       // 收录的线 = 编辑模式固定下来的全部线 + 普通模式里钉住的那一条；
@@ -726,8 +163,6 @@ app.registerExtension({
             out.push({
               x: Math.min(5, Math.max(-4, x)),
               ang: wrapAng(it.ang),
-              w: Number(it.w),
-              c: typeof it.c === "string" ? it.c : undefined,
             });
           }
         }
@@ -736,10 +171,25 @@ app.registerExtension({
         syncLinesToBackend();
       };
 
+      // 写 node.properties 统一走 setProperty：litegraph 的 setProperty 会通知属性面板，
+      // 并把工作流标脏（不标脏的话改完保存路径 / 线集合，关标签页前的「未保存」提示不亮，
+      // 用户的设置会悄悄丢掉）。老前端没有这个方法时退回直接写。
+      const writeProp = (k, v) => {
+        if (!node.properties) node.properties = {};
+        if (typeof node.setProperty === "function") {
+          try {
+            node.setProperty(k, v);
+          } catch (err) {
+            // 个别版本在 onConfigure 阶段不让 setProperty，退回直接写
+          }
+        }
+        if (!node.properties) node.properties = {};
+        if (node.properties[k] !== v) node.properties[k] = v;
+      };
+
       // 编辑过程中只改内存，点「保存并退出」才写回 properties
       const persistLines = () => {
-        node.properties = node.properties || {};
-        node.properties.ibc_lines = copyLines(st.lines);
+        writeProp("ibc_lines", copyLines(st.lines));
         syncLinesToBackend();
       };
 
@@ -840,12 +290,12 @@ app.registerExtension({
         const isSave = ref.type === "ibc_save";
         if (cur === ref) {
           // 保存按钮的 value 恒定，旧工作流里存的「带线条输出」也归一到隐藏线条
-          if (isSave) ref.value = "隐藏线条输出";
+          if (isSave) ref.value = "hidden_lines";
           return true;
         }
 
         // 保留工作流里存下来的值，widgets_values 索引和顺序都不变。
-        // 保存按钮例外：它只是两个动作，value 恒为「隐藏线条输出」，
+        // 保存按钮例外：它只是两个动作，value 恒为 hidden_lines，
         // 后端已经不看这个参数了（第二个输出口 segmented 固定带切段），
         // 留着只是为了老工作流的控件顺序不整体错位。
         const keep = isSave
@@ -879,8 +329,7 @@ app.registerExtension({
 
       const setPrefix = (v) => {
         const s = normPrefix(v);
-        if (!node.properties) node.properties = {};
-        node.properties[PREFIX_PROP] = s;
+        writeProp(PREFIX_PROP, s);
         const w = prefixWidget();
         if (w) w.value = s;
       };
@@ -911,27 +360,40 @@ app.registerExtension({
           if (w) w.value = s;
           this.setDirtyCanvas(true, true);
         } else if (name === LINE_COLOR_PROP) {
-          const c = normHexColor(value);
+          // 面板里可能存成 "#ABC" / "abc" / 空串，这里统一成 "#rrggbb"，认不出就回默认色
+          const c = normHexColor(value, LINE_COLOR_DEFAULT);
           if (!this.properties) this.properties = {};
           if (this.properties[LINE_COLOR_PROP] !== c) this.properties[LINE_COLOR_PROP] = c;
-          st.lineColor = c;
-          if (!st.edit && st.lines.length) notice(tx("colorEditOnly"), true);
           this.setDirtyCanvas(true, true);
-        } else if (name === LINE_FEATHER_PROP || name === LINE_W_PROP) {
-          const n = Math.min(
-            name === LINE_FEATHER_PROP ? LINE_FEATHER_MAX : LINE_W_MAX,
-            Math.max(0, Math.round(Number(value) || 0))
-          );
+        } else if (name === LINE_ALPHA_PROP) {
+          const a = normAlpha(value);
           if (!this.properties) this.properties = {};
-          this.properties[name] = n;
-          if (name === LINE_FEATHER_PROP) st.feather = n;
-          else st.lineW = Math.max(LINE_W_MIN, n);
-          if (name === LINE_W_PROP && !st.edit && st.lines.length) {
-            notice(tx("widthEditOnly"), true);
-          }
+          if (this.properties[LINE_ALPHA_PROP] !== a) this.properties[LINE_ALPHA_PROP] = a;
           this.setDirtyCanvas(true, true);
         }
         return out;
+      };
+
+      // ---------------------------------------------- 分割线线色 / 透明度（节点属性）
+      // 只作用于「存图时烤进去的那条线」和画布上的分割线本身，不参与切段。
+      const readLineColor = () =>
+        normHexColor(node.properties ? node.properties[LINE_COLOR_PROP] : "", LINE_COLOR_DEFAULT);
+
+      const readLineAlpha = () =>
+        normAlpha(node.properties ? node.properties[LINE_ALPHA_PROP] : LINE_ALPHA_DEFAULT);
+
+      const lineRgba = () => nodeLineRgba(node);
+
+      // 新建节点 / 打开旧工作流时补齐这两个属性，属性面板里才会出现这两行
+      const ensureLineStyleProps = () => {
+        if (!node.properties) node.properties = {};
+        // 老工作流里如果有 line_color（上一版的属性），先搬过来再用，别让用户白设一次
+        if (!node.properties[LINE_COLOR_PROP] && typeof node.properties.line_color === "string") {
+          const legacy = normHexColor(node.properties.line_color, "");
+          if (legacy) node.properties[LINE_COLOR_PROP] = legacy;
+        }
+        node.properties[LINE_COLOR_PROP] = readLineColor();
+        node.properties[LINE_ALPHA_PROP] = readLineAlpha();
       };
 
       // 右键菜单多一项，省得去翻属性面板在哪
@@ -953,50 +415,14 @@ app.registerExtension({
         return extra;
       };
 
-      // 分割线粗细（输出像素）：存在 node.properties 里，随工作流保存
-      const readLineW = () => {
-        const v = Number(node.properties && node.properties[LINE_W_PROP]);
-        if (!Number.isFinite(v)) return LINE_W_DEFAULT;
-        return Math.min(LINE_W_MAX, Math.max(LINE_W_MIN, Math.round(v)));
-      };
-
-      const setLineW = (v) => {
-        const w = Math.min(LINE_W_MAX, Math.max(LINE_W_MIN, Math.round(Number(v) || 0)));
-        st.lineW = w;
-        if (!node.properties) node.properties = {};
-        node.properties[LINE_W_PROP] = w;
-        // 粗细微调不需要弹提示每一格，太吵；只在变化时刷新按钮上的小字
-        node.setDirtyCanvas(true, true);
-      };
-
-      // 分割线颜色 / 羽化：同样存在 node.properties 里，属性面板直接改
-      const readLineColor = () =>
-        normHexColor(node.properties ? node.properties[LINE_COLOR_PROP] : "");
-
-      const readFeather = () => {
-        const v = Number(node.properties ? node.properties[LINE_FEATHER_PROP] : 0);
-        if (!Number.isFinite(v)) return LINE_FEATHER_DEFAULT;
-        return Math.min(LINE_FEATHER_MAX, Math.max(0, Math.round(v)));
-      };
-
-      // 新建节点 / 打开旧工作流时补齐这两个属性，属性面板里才会出现这两行
-      const ensureStyleProps = () => {
-        if (!node.properties) node.properties = {};
-        if (typeof node.properties[LINE_COLOR_PROP] !== "string") {
-          node.properties[LINE_COLOR_PROP] = LINE_COLOR_DEFAULT;
-        } else {
-          node.properties[LINE_COLOR_PROP] = normHexColor(node.properties[LINE_COLOR_PROP]);
+      // 上一版开放过 line_width / line_color / line_feather 三个属性，后来改成固定样式。
+      // 现在颜色和透明度换成了 split_line_color / split_line_alpha，老键名已经没有意义：
+      // 留着它们属性面板会画出改半天没反应的输入框，所以在加载时清掉。
+      const stripLegacyStyleProps = () => {
+        if (!node.properties) return;
+        for (const k of LEGACY_STYLE_PROPS) {
+          if (k in node.properties) delete node.properties[k];
         }
-        if (!Number.isFinite(Number(node.properties[LINE_FEATHER_PROP]))) {
-          node.properties[LINE_FEATHER_PROP] = LINE_FEATHER_DEFAULT;
-        } else {
-          node.properties[LINE_FEATHER_PROP] = readFeather();
-        }
-        if (!Number.isFinite(Number(node.properties[LINE_W_PROP]))) {
-          node.properties[LINE_W_PROP] = LINE_W_DEFAULT;
-        }
-        st.lineColor = readLineColor();
-        st.feather = readFeather();
       };
 
       // 底部信息条：尺寸 / 保存结果，几秒后自动恢复
@@ -1014,34 +440,23 @@ app.registerExtension({
       // ---------------------------------------------- 保存到磁盘
       // 存哪些线：编辑里已经点下来的线全算；普通模式里钉住的那条也算。
       // 编辑模式里跟着鼠标的虚线还没确定，不参与保存。
-      // 每条线带上自己的线色 / 线宽，存图才和预览一致。
+      // 线本身只有几何，样式固定，存图时按屏幕上的观感换算粗细。
       const collectSaveLines = () => {
-        const out = st.lines.map((l) => {
-          const w = Number(l.w);
-          return {
-            x: l.x,
-            ang: l.ang,
-            w: Number.isFinite(w) ? Math.min(LINE_W_MAX, Math.max(LINE_W_MIN, w)) : st.lineW,
-            c: typeof l.c === "string" && l.c ? normHexColor(l.c) : st.lineColor,
-          };
-        });
+        const out = st.lines.map((l) => ({ x: l.x, ang: l.ang }));
         if (st.live.on && st.live.pinned) {
-          // 查看模式钉住的那条画在屏幕上是 1px（1 / 画布缩放 个画布单位），
-          // 换算成输出像素时把画布缩放也除掉，存出来才会是同样的视觉比例。
-          const bx = boxOf();
-          const kOut = bx && st.imgA.naturalWidth ? bx.f.w / st.imgA.naturalWidth : 1;
-          const sc = (app.canvas && app.canvas.ds && app.canvas.ds.scale) || 1;
-          out.push({
-            x: st.live.x,
-            ang: st.live.ang,
-            w: Math.min(
-              LINE_W_MAX,
-              Math.max(1, Math.round(NORMAL_LINE_W / Math.max(0.02, kOut * sc)))
-            ),
-            c: NORMAL_LINE_HEX,
-          });
+          out.push({ x: st.live.x, ang: st.live.ang });
         }
         return out;
+      };
+
+      // 屏幕上的线是固定的 SPLIT_LINE_W 个屏幕像素。
+      // 存图时按「预览缩放 × 画布缩放」把它折算回输出像素，存出来的线在视觉上等粗；
+      // 折算结果不足 1 像素时保底 1，免得大图上的细线直接消失。
+      const bakedLineWidth = () => {
+        const bx = boxOf();
+        const kOut = bx && st.imgA.naturalWidth ? bx.f.w / st.imgA.naturalWidth : 1;
+        const sc = (app.canvas && app.canvas.ds && app.canvas.ds.scale) || 1;
+        return Math.max(1, SPLIT_LINE_W / Math.max(0.02, kOut * sc));
       };
 
       const readParams = () => {
@@ -1054,22 +469,71 @@ app.registerExtension({
         return { alpha, mode };
       };
 
-      // 滑块渲染是 `${label}  ${value}`。某些状态里 blend_factor 的 label 被存成了
-      // 「blend_factor: 0.55」这种自带数值的字符串，于是同一个数字被画两遍。
-      // 把 label 清空，让渲染回落到 widget 名，数值就只剩一个。
+      // 滑块渲染出来是「<label>  <value>」。某些状态下 blend_factor 的 label 被写成了
+      // 「blend_factor: 0.50」这种自带数值的字符串，原生渲染再把值画一遍，同一行就出现
+      // 两个 0.50。这里把 label 换成「写入即清洗」的访问器：不管谁往里塞，存下来的只有名字，
+      // 和 widget 名一样时留空，交给原生渲染回落到名字。
+      const FACTOR_LABEL_TAIL = /[:：]\s*[-+]?\d*\.?\d+\s*$/;
       const normalizeFactorLabel = () => {
         const w = (node.widgets || []).find((x) => x && x.name === "blend_factor");
         if (!w) return;
-        const raw = typeof w.label === "string" ? w.label : "";
-        if (!raw) return;
-        const stripped = raw.replace(/[:：]\s*[-+]?\d*\.?\d+\s*$/, "").trim();
-        const next = stripped && stripped !== w.name ? stripped : "";
-        if (w.label !== next) w.label = next;
+
+        const clean = (v) => {
+          const s = typeof v === "string" ? v.replace(FACTOR_LABEL_TAIL, "").trim() : v;
+          return s === w.name ? "" : s;
+        };
+
+        if (w._ibcLabelHook) {
+          w._ibcLabel = clean(w._ibcLabel);
+          return;
+        }
+        w._ibcLabelHook = true;
+        w._ibcLabel = clean(typeof w.label === "string" ? w.label : "");
+        Object.defineProperty(w, "label", {
+          configurable: true,
+          enumerable: true,
+          get() { return this._ibcLabel; },
+          set(v) {
+            this._ibcLabel = clean(v);
+          },
+        });
       };
 
-      // 按原图分辨率离屏重画一遍，和预览共用 paintSegmented，
-      // 所以线宽 / 线色 / 羽化在预览和存出来的文件里是同一套结果。
-      // mark = true 时把分割线本身也画上去（颜色 line_color，粗细 line_width）。
+      // blend_mode 的选项值是「中文名 english_key」这种混排。它是协议的一部分 ——
+      // 老工作流存的、后端 combo 认的都是这串字符串，改成纯 key 会让旧图报
+      // "Value not in list"，所以值不动，只换**显示名**。
+      // ComfyUI 的 COMBO widget 支持 options.getOptionLabel：控件上那行文字和点开的
+      // 下拉菜单都走它（逐帧求值，切语言立刻生效），提交给后端的值仍是原字符串。
+      // 于是英文界面看到 Multiply，中文界面看到正片叠底。
+      // 不支持这个扩展点的老前端会照旧显示混排，不算回退。
+      const localizeModeWidget = () => {
+        const w = (node.widgets || []).find((x) => x && x.name === "blend_mode");
+        if (!w) return;
+        if (!w.options || typeof w.options !== "object") w.options = {};
+        if (w._ibcModeLabel) return;
+        w._ibcModeLabel = true;
+        w.options.getOptionLabel = (v) => modeLabel(modeKey(v));
+      };
+
+      // 画布上的标题加 fufu 前缀，两个节点一眼就能找到。
+      // display_name 里已经带了前缀（locales），正常情况下这里什么都不做；
+      // 只有在标题仍是「默认值」时才补 —— 有的前端 / 翻译插件会把标题退回节点类型名。
+      // 用户自己改过标题（不等于任何一个默认值）就不碰，title 会跟着工作流存下来。
+      const TITLE_PREFIX = "fufu";
+      const DEFAULT_TITLES = isViewer
+        ? ["ImageBlendComparerViewer", "Image Blend Comparer (View Only)", "图像混合对比（仅查看）"]
+        : ["ImageBlendComparer", "Image Blend Comparer", "图像混合对比"];
+      const ensureTitle = () => {
+        const cur = typeof node.title === "string" ? node.title.trim() : "";
+        if (!cur) return;
+        if (cur.toLowerCase().startsWith(TITLE_PREFIX)) return;
+        if (DEFAULT_TITLES.indexOf(cur) < 0) return;
+        node.title = TITLE_PREFIX + " " + cur;
+      };
+
+      // 按原图分辨率离屏重画一遍，和预览共用 paintSegmented 与同一组样式常量，
+      // 所以存出来的文件里切段和分割线跟屏幕上看到的是同一套结果。
+      // mark = true 时把分割线本身也画上去（半透明钢蓝，1 屏幕像素折算回输出像素）。
       const buildComposite = (withLines, mark) => {
         const A = st.imgA;
         const B = st.imgB;
@@ -1087,20 +551,19 @@ app.registerExtension({
 
         const par = readParams();
         const lines = withLines ? collectSaveLines() : [];
-        const feather = withLines ? st.feather : 0;
 
-        paintSegmented(ctx, 0, 0, w, h, lines, A, B, par, feather);
+        paintSegmented(ctx, 0, 0, w, h, lines, A, B, par);
 
         if (mark && lines.length) {
-          // 分割线本身：每条线用自己的线色 / 线宽，只画在图片范围内
+          // 分割线本身：颜色 / 透明度与预览完全相同，只画在图片范围内
           const f = { x: 0, y: 0, w, h };
+          const lw = bakedLineWidth();
           ctx.save();
           ctx.beginPath();
           ctx.rect(0, 0, w, h);
           ctx.clip();
           ctx.lineCap = "butt";
           for (const l of lines) {
-            const lw = Math.max(1, Math.round(Number(l.w) || st.lineW));
             // 两端各多探出去 lw，让线被画布边界垂直切断；
             // 端点正好停在边界上的话，粗斜线会缺掉一个三角口，看着像断了一截。
             const pad = lw + 2;
@@ -1111,7 +574,7 @@ app.registerExtension({
               h: h + pad * 2,
             });
             if (!seg) continue;
-            ctx.strokeStyle = l.c || st.lineColor;
+            ctx.strokeStyle = lineRgba();
             ctx.lineWidth = lw;
             ctx.beginPath();
             ctx.moveTo(seg[0], seg[1]);
@@ -1135,7 +598,11 @@ app.registerExtension({
         saveTs = now;
 
         const A = st.imgA;
-        if (!A || !A.complete || !A.naturalWidth) {
+        const B = st.imgB;
+        // 两个输入都得在：只有 A 的时候 buildComposite 会直接返回纯 A 的图，
+        // 那样「保存混合图像」会静默存成一张没混合过的图，比报错更难查
+        if (!A || !A.complete || !A.naturalWidth ||
+            !B || !B.complete || !B.naturalWidth) {
           notice(tx("needQueue"), false);
           return;
         }
@@ -1158,7 +625,23 @@ app.registerExtension({
           });
           if (!blob.size) throw new Error(tx("encodeFailed"));
 
-          const url = api.apiURL("/ibc/save?prefix=" + encodeURIComponent(prefix));
+          // 先把 workflow 交给后端换个 token（图片通道保持纯二进制流式），
+          // 后端落盘时把它写进 PNG 文本块 —— 存出来的图拖回 ComfyUI 能还原整张图，
+          // 和官方 SaveImage 的行为一致。失败不影响存图，只是少个文本块。
+          const wid = "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+          try {
+            await fetch(api.apiURL("/ibc/meta?token=" + wid), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ workflow: app.graph.serialize() }),
+            });
+          } catch (err) {
+            console.warn("[IBC] workflow metadata skipped", err);
+          }
+
+          const url = api.apiURL(
+            "/ibc/save?prefix=" + encodeURIComponent(prefix) + "&wid=" + wid
+          );
           const res = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "image/png" },
@@ -1188,8 +671,14 @@ app.registerExtension({
       outRef = {
         name: "output_lines",
         type: "ibc_save",
-        value: "隐藏线条输出",
+        value: "hidden_lines",
         options: {},
+        // 前端悬停提示的顺序是：先读 widget.tooltip，取不到才去 nodeDef 里按 widget 名字
+        // 查 inputs[name].tooltip。这颗假 widget 顶着 output_lines 的名字，
+        // 不显式覆盖就会把后端那条「Deprecated…」的参数说明吸过来。
+        get tooltip() {
+          return tx("saveHint");
+        },
         y: 0,
         last_y: 0,
         computeSize(width) {
@@ -1205,27 +694,14 @@ app.registerExtension({
           ctx.font = "12px sans-serif";
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
-          drawPills(ctx, g, top, h, [
-            {
-              label: SAVE_SLOTS[0].label,
-              fill: th.fill,
-              stroke: th.stroke,
-              strokeHi: th.strokeHi,
-              color: th.text,
-              hover: st.hoverSave === 0,
-            },
-            {
-              label: SAVE_SLOTS[1].label,
-              fill: th.fill,
-              stroke: th.stroke,
-              strokeHi: th.strokeHi,
-              color: th.text,
-              hover: st.hoverSave === 1,
-              meta: `${st.lineW}px`,
-              metaColor: st.hoverSave === 1 ? th.text : th.muted,
-              swatch: st.lineColor,
-            },
-          ]);
+          // 仅查看版只有一个按钮，占满整行；完整版是两个平分
+          drawPills(ctx, g, top, h, saveSlots.map((s) => ({
+            label: s.label,
+            fill: th.fill,
+            stroke: th.stroke,
+            strokeHi: th.strokeHi,
+            color: th.text,
+          })));
           ctx.restore();
         },
         mouse(e, pos) {
@@ -1233,7 +709,7 @@ app.registerExtension({
           if (t !== "pointerdown" && t !== "mousedown") return false;
           const k = hitSaveRow(pos);
           if (k < 0) return false;
-          doSave(SAVE_SLOTS[k]);
+          doSave(saveSlots[k]);
           return true;
         },
       };
@@ -1246,7 +722,7 @@ app.registerExtension({
         if (pos[1] < outRef.last_y - 2 || pos[1] > outRef.last_y + SEG_H + 2) return -1;
         const g = rowGeom(node);
         if (pos[0] < g.x - 2 || pos[0] > g.x + g.w + 2) return -1;
-        return slotAt(pos[0], g.x, g.w, SAVE_SLOTS.length);
+        return slotAt(pos[0], g.x, g.w, saveSlots.length);
       }
 
       // split_lines 不在界面上显示，但要保留这一行 widget，否则 widgets_values 索引错位
@@ -1453,7 +929,7 @@ app.registerExtension({
       node.onMouseDown = function (e, pos) {
         const k = hitSaveRow(pos);
         if (k >= 0) {
-          doSave(SAVE_SLOTS[k]);
+          doSave(saveSlots[k]);
           return true;
         }
 
@@ -1476,17 +952,18 @@ app.registerExtension({
           if (hit >= 0) {
             st.lines.splice(hit, 1);
           } else {
-            // 固定下来这条，颜色 / 粗细就是「拉出来这一刻」属性面板里的值
+            // 样式是固定的，这里只记几何
             st.lines.push({
               x: xThroughPoint(pos, bx.f, st.live.ang),
               ang: st.live.ang,
-              w: st.lineW,
-              c: st.lineColor,
             });
           }
           st.needMove = { x: pos[0], y: pos[1] };
           st.live.on = false;
           st.delHit = -1;
+          // 编辑过程中线集合也可能变（新增 / 删除）。这里顺手同步一次，
+          // 否则此刻入队执行，segmented 输出用的还是进编辑前的线，和画面不符。
+          syncLinesToBackend();
         } else {
           // 普通模式：单击把浮动线钉在原地
           if (!st.live.on) st.live.x = xThroughPoint(pos, bx.f, st.live.ang);
@@ -1506,13 +983,6 @@ app.registerExtension({
       node.onMouseMove = function (e, pos) {
         // 缩放进行中：框架在改尺寸，别再动线，也别抢光标
         if (inGrabCorner(pos)) return false;
-
-        // 悬停在哪颗保存按钮上（用来把「保存混合分割图像」右边那行线宽小字点亮）
-        const hs = hitSaveRow(pos);
-        if (hs !== st.hoverSave) {
-          st.hoverSave = hs;
-          node.setDirtyCanvas(true, false);
-        }
 
         const bx = boxOf();
         const inside = !!bx && insideBox(pos, bx.f);
@@ -1571,20 +1041,56 @@ app.registerExtension({
         return false;
       };
 
+      // blend_factor 那一行的命中判定。widget.last_y 是上一帧画控件时记下的节点局部坐标，
+      // 还没画过（缺失 / 为 0）就返回 null —— 否则会在节点标题栏上误吃滚轮。
+      const factorRowHit = (local) => {
+        const w = (node.widgets || []).find((x) => x && x.name === "blend_factor");
+        if (!w) return null;
+        const top = Number(w.last_y);
+        if (!Number.isFinite(top) || top <= 0) return null;
+        const h = (w.size && Number(w.size[1])) || SEG_H;
+        if (local[1] < top - 1 || local[1] > top + h + 1) return null;
+        if (local[0] < 2 || local[0] > node.size[0] - 2) return null;
+        return w;
+      };
+
       // 编辑模式下滚轮只旋转「还没固定」的浮动线。
       // 光标压在已有线上时（那条线显示红色）滚轮不做事——已固定的线只能点击删除，
       // 返回 false 让事件继续走，画布照常缩放。
       node._ibcWheel = function (e, graphPos) {
         const local = [graphPos[0] - node.pos[0], graphPos[1] - node.pos[1]];
 
-        // 光标压在「保存混合分割图像」上时，滚轮 = 调分割线粗细（烤进图片的那根黑线）
-        if (hitSaveRow(local) === 1) {
-          const d = (e && (e.deltaY || e.detail)) || 0;
-          if (!d) return false;
-          const next = st.lineW + (d < 0 ? 1 : -1);
-          setLineW(next);
-          notice(tx("lineWidth", { w: st.lineW }), true);
-          return true;
+        // 光标压在 blend_factor 那一行（截图里那条滑轨）→ 滚轮微调数值，不用去拖那个小圆点。
+        // 一格 = widget 自己的 step（默认 0.01），按住 Shift 一次走 5 格。
+        const fw = factorRowHit(local);
+        if (fw) {
+          const dy0 = (e && (e.deltaY || e.detail)) || 0;
+          if (!dy0) return true;
+          const opt = fw.options || {};
+          const min = Number.isFinite(Number(opt.min)) ? Number(opt.min) : 0;
+          const max = Number.isFinite(Number(opt.max)) ? Number(opt.max) : 1;
+          const stp = Number(opt.step) > 0 ? Number(opt.step) : 0.01;
+          const dir = dy0 < 0 ? 1 : -1;
+          const mult = e && e.shiftKey ? 5 : 1;
+          const prev = Number(fw.value);
+          let next = prev + dir * stp * mult;
+          next = Math.min(max, Math.max(min, Math.round(next / stp) * stp));
+          next = Number(next.toFixed(4));
+          if (next !== prev) {
+            fw.value = next;
+            // 两条通知都发：widget.callback 给监听 widget 的扩展，
+            // node.onWidgetChanged 给用新版 API 的前端 / 别的插件。
+            if (typeof fw.callback === "function") fw.callback(next, app.canvas, node, [0, 0]);
+            if (typeof node.onWidgetChanged === "function") {
+              try {
+                node.onWidgetChanged(fw.name, next, prev, fw);
+              } catch (err) {
+                // 第三方实现抛错不该影响滚轮本身
+              }
+            }
+            node.setDirtyCanvas(true, true);
+          }
+          return true;   // 吃掉滚轮，别让画布跟着缩放
         }
 
         if (!st.edit) return false;
@@ -1611,7 +1117,6 @@ app.registerExtension({
       node.onMouseLeave = function () {
         // 光标交给框架：它每次 mousemove 都会按 resizeDirection / 悬停对象重算
         // 离开节点 → 固定住的线保留，下次移入再解除固定
-        if (st.hoverSave !== -1) st.hoverSave = -1;
         leaveImage();
         node.setDirtyCanvas(true, true);
       };
@@ -1620,12 +1125,15 @@ app.registerExtension({
       installWidget(outRef);
       hideLinesWidget();
       hidePrefixWidget();
-      installEditButton();
+      if (!isViewer) installEditButton();   // 仅查看版没有编辑分割线这一行
       ensurePrefix();
+      ensureLineStyleProps();
       bindLines();
-      st.lineW = readLineW();
-      ensureStyleProps();
+      stripLegacyStyleProps();
       normalizeFactorLabel();
+      localizeModeWidget();
+      fixOutputLines();
+      ensureTitle();
 
       // 上一版还有个 preview_mode 参数（对比 / 混合两个按钮），现在整块删掉了。
       // 旧工作流存的 widgets_values 是 [factor, mode, preview_mode, split_lines, output_lines]，
@@ -1640,7 +1148,7 @@ app.registerExtension({
           OUT_VALUES.indexOf(last) >= 0;
         if (!isOldPreview) return;
 
-        const next = [vals[0], vals[1], vals[3], vals[4]];
+        const next = [vals[0], vals[1], vals[3], normOutputLines(vals[4])];
         info.widgets_values = next;
         node.widgets_values = next;
 
@@ -1652,8 +1160,28 @@ app.registerExtension({
         setW("blend_factor", vals[0]);
         setW("blend_mode", vals[1]);
         setW("split_lines", vals[3]);
-        setW("output_lines", vals[4]);
+        setW("output_lines", normOutputLines(vals[4]));
       };
+
+      // output_lines 的值会跟 prompt 一起提交，后端只认机器值。
+      // 旧工作流的 widgets_values 里存的是中文，这里就地改写（widget 值和缓存数组都改，
+      // 前者决定提交内容，后者决定再保存时写回工作流的内容）。
+      // 用函数声明而不是 const 箭头：onNodeCreated 末尾就要调它，声明会提升，const 不会。
+      function fixOutputLines() {
+        const w = (node.widgets || []).find((x) => x && x.name === "output_lines");
+        if (w) {
+          const v = normOutputLines(w.value);
+          if (w.value !== v) w.value = v;
+        }
+        const arr = node.widgets_values;
+        if (Array.isArray(arr)) {
+          for (let i = 0; i < arr.length; i++) {
+            if (typeof arr[i] === "string" && OUT_VALUES.indexOf(arr[i]) >= 0) {
+              arr[i] = normOutputLines(arr[i]);
+            }
+          }
+        }
+      }
 
       const origOnConfigure = node.onConfigure;
       node.onConfigure = function () {
@@ -1666,12 +1194,15 @@ app.registerExtension({
         installWidget(outRef);
         hideLinesWidget();
         hidePrefixWidget();
-        installEditButton();
+        if (!isViewer) installEditButton();
         ensurePrefix();
+        ensureLineStyleProps();
         bindLines();
-        st.lineW = readLineW();
-        ensureStyleProps();
+        stripLegacyStyleProps();
         normalizeFactorLabel();
+        localizeModeWidget();
+        fixOutputLines();
+        ensureTitle();
         resetLive();
         node.setDirtyCanvas(true, true);
         return out;
@@ -1699,7 +1230,8 @@ app.registerExtension({
         return out;
       };
 
-      node.setSize([NODE_W, NODE_H]);
+      // 仅查看版少一行（没有「编辑分割线」），高度也少一行
+      node.setSize([NODE_W, isViewer ? NODE_H - SEG_H - 6 : NODE_H]);
       requestAnimationFrame(() => node.setDirtyCanvas(true, true));
       return ret;
     };
@@ -1749,45 +1281,98 @@ app.registerExtension({
       }
 
       const f = this._ibcFit(r, A.naturalWidth, A.naturalHeight);
-      ctx.drawImage(A, f.x, f.y, f.w, f.h);
 
       // -------------------------------------------------- 收集线
       const list = [];
-      st.lines.forEach((l, i) =>
-        list.push({ x: l.x, ang: l.ang, w: l.w, c: l.c, live: false, idx: i })
-      );
+      st.lines.forEach((l, i) => list.push({ x: l.x, ang: l.ang, live: false, idx: i }));
       if (st.live.on) {
         list.push({ x: st.live.x, ang: st.live.ang, live: true, pinned: st.live.pinned });
       }
 
       const items = list.map((l) => ({ l, g: lineGeom(l, f) }));
 
-      // 画面上一条线都没有时，在「保存混合分割图像」上滚轮调粗细是看不出效果的，
-      // 所以悬停那颗按钮时临时画一条居中的参考线（只画线，不参与切段）。
-      if (st.hoverSave === 1 && !st.edit && !st.live.on && !st.lines.length) {
-        const ruler = { x: 0.5, ang: 0, live: true, ruler: true, idx: -1 };
-        items.push({ l: ruler, g: lineGeom(ruler, f) });
-      }
-
-      // -------------------------------------------------- 奇偶交替的 A / 混合结果
+      // -------------------------------------------------- 奇偶交替的 A / 混合结果（离屏缓存）
       // 每条线贡献一个「法线正方向」的半平面，用 even-odd 填充规则取异或：
       // 被奇数条线覆盖的地方叠上混合结果，偶数条（含 0）保持 A 原图。
-      // 合成函数和存图共用，羽化半径按预览缩放折算成同样的视觉比例。
-      if (bReady) {
-        const kScale = A.naturalWidth ? f.w / A.naturalWidth : 1;
-        const par = { alpha: st.alpha, mode: st.cssMode };
-        paintSegmented(
-          ctx,
-          f.x,
-          f.y,
-          f.w,
-          f.h,
-          list.map((l) => ({ x: l.x, ang: l.ang })),
-          A,
-          B,
-          par,
-          st.feather * kScale
-        );
+      // 合成函数和存图共用。
+      //
+      // 为什么缓存：LiteGraph 只要鼠标在画布上动一下就整帧重画，这个函数是每帧都跑的，
+      // 每帧要 drawImage(A) + 裁切 + 复合 B，subtract 模式还要逐像素 getImageData /
+      // putImageData。这里按「输入签名」把结果缓存成一张位图，签名没变就直接贴回去；
+      // 签名变了照旧重画，所以画面和以前一样，只是不再重复算。
+      // 缓存画布按「画布单位 × 真实设备缩放」开，贴回来是 1:1，不会糊。
+      const devScale = (() => {
+        try {
+          const s = Math.abs(ctx.getTransform().a);
+          if (s > 0) return s;
+        } catch (err) {
+          // 极老的前端没有 getTransform，退回节点缩放
+        }
+        return Math.max(0.01, scale);
+      })();
+      const cw = Math.max(1, Math.round(f.w * devScale));
+      const ch = Math.max(1, Math.round(f.h * devScale));
+
+      // 像素太多就不缓存（放大到很大时缓存画布本身就很占显存，不划算）
+      let sig = null;
+      if (cw * ch <= 16000000) {
+        sig =
+          cw + "x" + ch + "|" + st.alpha.toFixed(4) + "|" + st.cssMode + "|" +
+          (bReady ? "1" : "0") + "|" + A.src + "|" + (bReady ? B.src : "");
+        for (const l of list) sig += "|" + l.x.toFixed(5) + "," + l.ang.toFixed(4);
+      }
+
+      const cache = (st.cache = st.cache || { sig: null, cv: null });
+
+      if (sig && cache.sig === sig && cache.cv) {
+        ctx.drawImage(cache.cv, f.x, f.y, f.w, f.h);
+      } else {
+        let target = ctx;
+        let cv = null;
+        if (sig) {
+          cv = cache.cv || (cache.cv = document.createElement("canvas"));
+          const cc = cv.getContext("2d");
+          if (cv.width !== cw || cv.height !== ch) {
+            cv.width = cw;              // 改尺寸会自动清空画布，并把状态重置成默认值
+            cv.height = ch;
+          } else {
+            // 必须先回到单位变换再清，否则用的是上一帧留下的 translate(-f.x, -f.y)，
+            // 清不到左上角那一块，会留下上一帧的残影
+            cc.setTransform(1, 0, 0, 1, 0, 0);
+            cc.clearRect(0, 0, cw, ch);
+          }
+          cc.globalAlpha = 1;
+          cc.globalCompositeOperation = "source-over";
+          cc.scale(devScale, devScale);
+          cc.translate(-f.x, -f.y);   // 用和主画布一致的坐标画，下游代码一个字都不用改
+          target = cc;
+        }
+
+        target.drawImage(A, f.x, f.y, f.w, f.h);
+
+        if (bReady) {
+          paintSegmented(
+            target,
+            f.x,
+            f.y,
+            f.w,
+            f.h,
+            list.map((l) => ({ x: l.x, ang: l.ang })),
+            A,
+            B,
+            { alpha: st.alpha, mode: st.cssMode },
+            // subtract / add 的逐像素层按这个倍数开到设备分辨率，
+            // HiDPI 下才和缓存画布（cw×ch）、和存图结果同分辨率
+            devScale
+          );
+        }
+
+        if (cv) {
+          ctx.drawImage(cv, f.x, f.y, f.w, f.h);
+          cache.sig = sig;
+        } else if (cache.sig) {
+          cache.sig = null;
+        }
       }
 
       ctx.restore();
@@ -1797,51 +1382,24 @@ app.registerExtension({
       // 端点先沿方向多探出「线宽 + 2」再交给 ctx.clip() 切掉 —— 线的端点如果正好停在
       // 矩形边上，粗斜线出口处会缺掉一个三角口（看着像断了一截），多探出一点就是垂直
       // 贴边的整齐断口。
-      const kOut = A.naturalWidth ? f.w / A.naturalWidth : 1;
-      // 预览里的线宽 = 输出像素 × 预览缩放（f.w / 原图宽），和存图是同一个比例：
-      // 存出来是 N px 的线，在节点里就该正好占 N × kOut 个画布单位（再乘画布缩放 = 屏幕像素）。
-      // 之前这里用过 `1 + (N-1) × 缩放` 的补偿式，还带了个 0.3 的下限，结果节点里看着 2.5px、
-      // 存出来只相当于 1.4px —— 两边对不上。现在只有「不足 0.75 屏幕像素」时才给可见下限，
-      // 免得 1px 的线在小节点里彻底看不见。
-      const hair = 0.75 / Math.max(0.05, scale);
-      const lwOf = (v) => {
-        const n = Number(v);
-        const px = Number.isFinite(n) && n > 0 ? n : st.lineW;
-        return Math.max(hair, Math.min(LINE_W_MAX, Math.max(LINE_W_MIN, px)) * kOut);
-      };
-      const lwProp = lwOf(st.lineW);
-      // 查看模式固定样式：除以 scale 让它在任何缩放下看上去都是 1px 屏幕像素
-      const lwFixed = Math.max(0.5, NORMAL_LINE_W / scale);
+      //
+      // 样式对齐官方 Compare Images：1 屏幕像素的半透明细条，不跟画布缩放变化
+      // （所以除以 scale），也没有圆手柄。粗细固定，颜色和透明度读节点属性。
+      const lwLine = Math.max(0.5, SPLIT_LINE_W / scale);
+      const splitRgba = nodeLineRgba(this);   // 每帧算一次，同一帧里所有线共用一个字符串
 
-      // 一条线「当时定下来的」样式 → 预览像素；旧工作流没存 w/c 就回落到当前属性
-      const lineWOf = (l) => lwOf(l && l.w);
-      const lineCOf = (l) =>
-        typeof l.c === "string" && l.c ? normHexColor(l.c) : st.lineColor;
-
-      // 每条线用哪套样式：
-      //   查看模式 · 跟随光标的线 / 单击钉住的线 → 固定 1px 灰色实线，属性改不动它
-      //   编辑模式 · 跟着光标的预览虚线         → 当下属性（颜色 + 粗细 + 虚线）
-      //   已经拉出来的线（编辑 / 查看模式都一样）→ 它自己的线色 / 线宽，也就是「拉出来那一刻」的设置
-      //   悬停「保存混合分割图像」的参考线       → 当下属性，等于预览存出来的那根线
-      //   光标压在已有线上准备删除              → 红色高亮，一次性反馈，不占属性
+      // 三种状态只有颜色和虚实不同，粗细是同一个：
+      //   编辑模式 · 跟着光标的预览线   → 虚线（还没固定，虚一下才看得出「预览」）
+      //   光标压在已有线上准备删除      → 红色高亮，一次性反馈
+      //   其余（普通模式浮动线 / 钉住的线 / 编辑模式已固定的线）→ 同一条半透明细条
       const styleOf = (l) => {
-        if (l.ruler) {
-          return { color: withAlpha(st.lineColor, 0.78), width: lwProp, dash: null };
-        }
-        if (l.live) {
-          if (st.edit) {
-            return {
-              color: withAlpha(st.lineColor, 0.95),
-              width: lwProp,
-              dash: [5 / scale, 4 / scale],
-            };
-          }
-          return { color: NORMAL_LINE_COLOR, width: lwFixed, dash: null };
+        if (l.live && st.edit) {
+          return { color: splitRgba, width: lwLine, dash: [5 / scale, 4 / scale] };
         }
         if (st.edit && l.idx === st.delHit) {
-          return { color: "rgba(255,107,107,0.95)", width: lineWOf(l), dash: null };
+          return { color: SPLIT_LINE_HOT, width: lwLine, dash: null };
         }
-        return { color: lineCOf(l), width: lineWOf(l), dash: null };
+        return { color: splitRgba, width: lwLine, dash: null };
       };
 
       if (items.length) {
@@ -1893,16 +1451,32 @@ app.registerExtension({
       }
     };
 
-    // 绘制里任何一处抛错都会让整帧失败、节点变白，而且每帧刷一次控制台。
-    // 包一层：报一次错就停画，节点至少还是原样，不会被刷屏。
+    // 绘制里任何一处抛错都会让整帧失败、节点变白。
+    // 但「报一次错就永久停画」会把一个小错误放大成永久白板（只能刷页面才好），
+    // 上一版就是用 lineRgba() 踩了这个坑：一处 ReferenceError → 之后再也不重绘。
+    // 所以改成：同一个错误只打一条日志，连续失败到 DRAW_FAIL_LIMIT 帧才熔断，
+    // 中间只要有一帧画成功就清零 —— 偶发错误能自动恢复，稳定错误也不会刷屏。
+    const DRAW_FAIL_LIMIT = 90;   // 60fps 下大约 1.5 秒
+
     const ibcDrawFrame = nodeType.prototype.onDrawForeground;
     nodeType.prototype.onDrawForeground = function (ctx) {
       if (this._ibcDrawErr) return;
       try {
-        return ibcDrawFrame.call(this, ctx);
+        const ret = ibcDrawFrame.call(this, ctx);
+        this._ibcDrawFails = 0;
+        return ret;
       } catch (err) {
-        this._ibcDrawErr = err;
-        console.error("[IBC] preview draw failed, stopped repainting (reload the page to retry):", err);
+        const n = (this._ibcDrawFails = (this._ibcDrawFails || 0) + 1);
+        if (n === 1) {
+          console.error(
+            "[IBC] preview draw failed, keep retrying (" + DRAW_FAIL_LIMIT + " frames max):",
+            err
+          );
+        }
+        if (n >= DRAW_FAIL_LIMIT) {
+          this._ibcDrawErr = err;
+          console.error("[IBC] preview draw keeps failing, repaint stopped until page reload:", err);
+        }
       }
     };
 

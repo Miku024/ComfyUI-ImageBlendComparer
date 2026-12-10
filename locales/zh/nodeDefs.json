@@ -1,6 +1,10 @@
 {
   "ImageBlendComparer": {
-    "display_name": "图像混合对比",
-    "description": "两个输出，同一套混合结果：\n1) image     —— 整幅混合图（A 与 B 按 blend_factor / blend_mode 混合）；\n2) segmented —— 按分割线切段：偶数段是 A 原图、奇数段是混合结果，和预览里一模一样。\nblend_factor / blend_mode 实时生效；两个输出和存出来的 PNG 用的是同一套公式。\n对比交互：鼠标在预览区划过，分割线跟随光标；单击把它钉住；鼠标移出图片仍保留。\n点「编辑分割线」可固定多条线：滚轮旋转浮动线，单击固定，点在已有线上即删除；退出时可选择保存 / 不保存 / 清除并退出。\n底部两个按钮直接把画面存成文件，不经过 Queue：\n  · 保存混合图像     —— 纯混合结果；\n  · 保存混合分割图像 —— 切段结果，并把分割线本身画上去。\n保存位置由 filename_prefix 决定，规则和「保存图像」节点一样：ComfyUI -> output/ComfyUI_00001_.png；sub/name -> output/sub/name_00001_.png；写绝对路径就直接存到那个目录。\n节点尺寸可自由拉伸，预览区跟随节点大小，图片等比装入，底部显示 B 的尺寸。"
+    "display_name": "fufu 图像混合对比",
+    "description": "两个输出，同一套混合结果：\n1) image     —— 整幅混合图（A 与 B 按 blend_factor / blend_mode 混合）；\n2) segmented —— 按分割线切段：偶数段是 A 原图、奇数段是混合结果，和预览里一模一样。\nblend_factor / blend_mode 实时生效；两个输出和存出来的 PNG 用的是同一套公式。\n对比交互：鼠标在预览区划过，分割线跟随光标；单击把它钉住；鼠标移出图片仍保留。\n点「编辑分割线」可固定多条线：滚轮旋转浮动线，单击固定，点在已有线上即删除；退出时可选择保存 / 不保存 / 清除并退出。\n底部两个按钮直接把画面存成文件，不经过 Queue：\n  · 保存混合图像     —— 纯混合结果；\n  · 保存混合分割图像 —— 切段结果，并把分割线本身画上去。\n保存位置由 filename_prefix 决定，规则和「保存图像」节点一样：ComfyUI -> output/ComfyUI_00001_.png；sub/name -> output/sub/name_00001_.png；绝对路径和越出 output 的路径会被拒绝。\n节点尺寸可自由拉伸，预览区跟随节点大小，图片等比装入，底部显示 B 的尺寸。"
+  },
+  "ImageBlendComparerViewer": {
+    "display_name": "fufu 图像混合对比（仅查看）",
+    "description": "只用来看的版本：预览、混合公式和主节点完全一样，但只做减法：\n1) 只有一个输出 image —— 整幅混合图（A 与 B 按 blend_factor / blend_mode 混合），没有 segmented；\n2) 只有一个「保存混合图像」按钮，没有「保存混合分割图像」；\n3) 没有「编辑分割线」—— 分割线跟着鼠标走、单击固定，纯粹用于对比查看。\nblend_factor / blend_mode 实时生效，不用重新排队。\n对比交互：鼠标在预览区划过，分割线跟随光标；单击把它钉住；鼠标移出图片仍保留。\n底部按钮直接把画面存成文件，不经过 Queue。保存位置由 filename_prefix 决定，规则和「保存图像」节点一样：ComfyUI -> output/ComfyUI_00001_.png；sub/name -> output/sub/name_00001_.png；绝对路径和越出 output 的路径会被拒绝。\n节点尺寸可自由拉伸，预览区跟随节点大小，图片等比装入，底部显示 B 的尺寸。"
   }
 }

@@ -35,7 +35,10 @@ BLEND_MODE_LABELS = {
 BLEND_MODES = tuple(BLEND_MODE_LABELS.values())
 LABEL_TO_KEY = {v: k for k, v in BLEND_MODE_LABELS.items()}
 
-OUTPUT_MODES = ("带线条输出", "隐藏线条输出")
+# output_lines 是历史遗留的占位参数（不再影响结果），但它的值会跟着 prompt 一起提交，
+# 所以用稳定的机器值而不是中文标签 —— 中文标签只适合显示，不适合当协议。
+# 旧工作流里存的是中文，由前端在加载时换成机器值（见 web/blend_comparer.js 的 normOutputLines）。
+OUTPUT_MODES = ("with_lines", "hidden_lines")
 
 _EPS = 1e-8
 
@@ -159,6 +162,13 @@ def _match_batch(t, n):
 
 def _save_preview(t, prefix):
     arr = np.clip(t.detach().cpu().numpy(), 0.0, 1.0)[..., :3]
+    # 单通道的 IMAGE（灰度 / 蒙版当图用）在这里会留下 HxWx1，PIL 的 fromarray
+    # 只认 HxW / HxWx3 / HxWx4，直接抛 "Cannot handle this data type"。
+    # blend 主路径在下面已经处理过 C==1，这里补上，两边保持一致。
+    if arr.shape[-1] == 1:
+        arr = np.repeat(arr, 3, axis=-1)
+    elif arr.shape[-1] != 3:
+        arr = np.repeat(arr[..., :1], 3, axis=-1)
     u8 = (arr * 255.0 + 0.5).astype(np.uint8)
     img = Image.fromarray(u8)   # u8 本来就是 HxWx3，不用再指定 mode
 
@@ -205,6 +215,9 @@ def _parse_lines(lines_json):
             continue
         if not (np.isfinite(x) and np.isfinite(a)):
             continue
+        # 和前端 xThroughPoint 的夹取范围一致：超出这个范围的线整条都在画面外，
+        # 会让整幅图退化成「全是 B」或「全是 A」，看起来像节点坏了
+        x = min(5.0, max(-4.0, x))
         out.append((x, a))
     return out
 
@@ -239,8 +252,12 @@ def _split_parity(lines, h, w):
     return parity
 
 
-def _apply_split(out, arr_a, lines):
-    """按分割线切段：偶数段 A 原图，奇数段是混合结果（和预览里看到的完全一致）。"""
+def _apply_split(out, arr_a, lines, parity=None):
+    """按分割线切段：偶数段 A 原图，奇数段是混合结果（和预览里看到的完全一致）。
+
+    parity 可以由调用方算一次复用（同一批图 h/w 相同、线也相同，
+    逐帧重算等于把整幅图的半平面判定做 N 遍，纯浪费）。
+    """
     if not lines:
         # 没有线 → 整幅都是混合结果，不切。
         # 但必须复制一份：直接返回 out 会让 image / segmented 两个输出
@@ -248,8 +265,9 @@ def _apply_split(out, arr_a, lines):
         return out.copy()
 
     h, w = int(out.shape[1]), int(out.shape[2])
-    parity = _split_parity(lines, h, w)[None, :, :, None]
-    return np.where(parity, out, arr_a)
+    if parity is None:
+        parity = _split_parity(lines, h, w)
+    return np.where(parity[None, :, :, None], out, arr_a)
 
 
 # ---------------------------------------------------------------- 节点
@@ -258,27 +276,50 @@ class ImageBlendComparer:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "image_a": ("IMAGE",),
-                "image_b": ("IMAGE",),
+                "image_a": ("IMAGE", {"tooltip": "Base image. Even segments of the preview and of the segmented output show this one."}),
+                "image_b": ("IMAGE", {"tooltip": "Overlay image, blended onto image_a by blend_factor / blend_mode."}),
                 "blend_factor": ("FLOAT", {
                     "default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01, "display": "slider",
+                    "tooltip": "Blend strength 0~1. Takes effect in the preview immediately, no queue needed.",
                 }),
-                "blend_mode": (list(BLEND_MODES), {"default": "正片叠底 multiply"}),
+                "blend_mode": (list(BLEND_MODES), {
+                    "default": "正片叠底 multiply",
+                    "tooltip": "Blend formula. Add / subtract have no CSS equivalent and are emulated in the preview.",
+                }),
                 # 前端分割线数据的传输通道（JSON），节点上折叠成 0 高度，不显示这一行
-                "split_lines": ("STRING", {"default": "[]", "multiline": False}),
+                "split_lines": ("STRING", {
+                    "default": "[]", "multiline": False,
+                    "tooltip": "Divider lines as JSON, written by the node UI. Not meant to be edited by hand.",
+                }),
                 # 旧工作流的兼容参数：第二个输出口现在是固定的，这个值不再参与运算，
                 # 只保留它在 widgets_values 里的位置，免得老工作流的控件顺序整体错位。
-                "output_lines": (list(OUTPUT_MODES), {"default": "带线条输出"}),
+                # 值用机器值；老工作流里的中文由前端加载时升级。
+                "output_lines": (list(OUTPUT_MODES), {
+                    "default": "with_lines",
+                    "tooltip": "Deprecated. Kept only so old workflows keep their widget order; it no longer changes the result.",
+                }),
                 # 节点内保存按钮用的文件名 / 路径，规则和「保存图像」节点一致：
                 #   ComfyUI            -> <output>/ComfyUI_00001_.png
                 #   sub/dir/name       -> <output>/sub/dir/name_00001_.png
-                #   D:/pics/name       -> D:/pics/name_00001_.png（绝对路径直接写）
-                "filename_prefix": ("STRING", {"default": "ComfyUI", "multiline": False}),
+                #   D:/pics/name       -> 拒绝（只允许写在 output 目录里）
+                #   支持 %width% %height% %year% %month% %day% %hour% %minute% %second%
+                "filename_prefix": ("STRING", {
+                    "default": "ComfyUI", "multiline": False,
+                    "tooltip": "Save name/path for the node's save buttons, same rules as Save Image: relative to the output folder only. Supports %width% %height% and %year% %month% %day% %hour% %minute% %second%.",
+                }),
             }
         }
 
     RETURN_TYPES = ("IMAGE", "IMAGE")
     RETURN_NAMES = ("image", "segmented")
+    OUTPUT_TOOLTIPS = (
+        "The whole blended image: image_a mixed with image_b by blend_factor / blend_mode.",
+        "Same blend, split by the divider lines: even segments show image_a, odd segments show the blend.",
+    )
+    SEARCH_ALIASES = [
+        "fufu", "image compare", "compare", "before after", "blend", "mix", "blend modes",
+        "图像对比", "对比", "混合",
+    ]
     FUNCTION = "blend"
     OUTPUT_NODE = True
     CATEGORY = "image/blend"
@@ -301,15 +342,108 @@ class ImageBlendComparer:
         "The save location comes from filename_prefix, same rules as the Save Image node:\n"
         "  ComfyUI        -> output/ComfyUI_00001_.png;\n"
         "  sub/name       -> output/sub/name_00001_.png;\n"
-        "  D:/pics/name   -> written to that absolute path as-is.\n"
+        "  absolute paths and paths escaping output are rejected.\n"
         "The node is freely resizable: the preview follows the node size, B's resolution is shown at the bottom."
     )
 
     def blend(self, image_a, image_b, blend_factor, blend_mode,
-              split_lines="[]", output_lines="带线条输出", **kwargs):
+              split_lines="[]", output_lines="with_lines", **kwargs):
         # **kwargs 兜住前端可能多塞的界面控件值（例如「编辑分割线」按钮），
         # 免得旧版前端不支持 options.serialize=false 时直接 TypeError。
         # output_lines 只是为了老工作流的控件位置兼容，值本身不再影响结果。
+        key = LABEL_TO_KEY.get(blend_mode, "normal")
+        alpha = float(min(1.0, max(0.0, float(blend_factor))))
+        lines = _parse_lines(split_lines)
+
+        h, w = int(image_a.shape[1]), int(image_a.shape[2])
+        b = _fit(image_b, h, w)
+
+        n = max(int(image_a.shape[0]), int(b.shape[0]))
+        a = _match_batch(image_a, n)
+        b = _match_batch(b, n)
+
+        # 半平面判定只跟 h / w / 线有关，整批共用一份，别逐帧重算
+        parity = _split_parity(lines, h, w) if lines else None
+
+        # 逐帧处理：整批一次性转成 float32 numpy，4K × N 张光输入数组就是
+        # N × 200MB 起，blend 内部还有若干同尺寸临时数组。改成先按帧算、写进
+        # 预分配的输出缓冲，峰值只跟单帧大小有关；结果与整批算法逐位相同
+        # （全是逐元素运算，没有跨帧耦合）。
+        full = np.empty((n, h, w, 3), dtype=np.float32)
+        seg = np.empty((n, h, w, 3), dtype=np.float32)
+
+        for i in range(n):
+            arr_a = a[i:i + 1, ..., :3].to(torch.float32).cpu().numpy()
+            arr_b = b[i:i + 1, ..., :3].to(torch.float32).cpu().numpy()
+            if arr_a.shape[-1] == 1:
+                arr_a = np.repeat(arr_a, 3, axis=-1)
+            if arr_b.shape[-1] == 1:
+                arr_b = np.repeat(arr_b, 3, axis=-1)
+
+            blended = _blend(arr_a, arr_b, key)
+            frame = np.clip(arr_a * (1.0 - alpha) + blended * alpha, 0.0, 1.0)
+            full[i] = frame[0]
+            seg[i] = _apply_split(frame, arr_a, lines, parity)[0]
+
+        full_t = torch.from_numpy(full).to(dtype=a.dtype, device=a.device)
+        seg_t = torch.from_numpy(seg).to(dtype=a.dtype, device=a.device)
+
+        ui = {
+            "a_image": [_save_preview(a[0], "a")],
+            "b_image": [_save_preview(b[0], "b")],
+        }
+        return {"ui": ui, "result": (full_t, seg_t)}
+
+
+# ---------------------------------------------------------------- 仅查看版
+class ImageBlendComparerViewer(ImageBlendComparer):
+    """「图像混合对比（仅查看）」：同一个混合，但只有 image 一个输出。
+
+    和主节点的差别只有三处，都只做减法：
+      1) 没有 segmented 输出 —— 没有下游要切段图，画布上的分割线纯粹是看对比用的；
+      2) 没有「保存混合分割图像」按钮 —— 前端只画一个保存按钮；
+      3) 没有编辑分割线 —— 浮线跟着鼠标、单击固定，钉下来的线只为看着方便。
+    混合公式和预览链路与主节点共用同一份实现，结果逐位一致（有测试对比过）。
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        # 输入和主节点保持一致：split_lines / output_lines / filename_prefix 在
+        # 这边也不参与运算（前两个只为前端控件顺序和按钮留位置），
+        # 保持同样的输入名，前端那套代码就不用为这边分叉。
+        return ImageBlendComparer.INPUT_TYPES()
+
+    RETURN_TYPES = ("IMAGE",)
+    RETURN_NAMES = ("image",)
+    OUTPUT_TOOLTIPS = (
+        "The whole blended image: image_a mixed with image_b by blend_factor / blend_mode.",
+    )
+    SEARCH_ALIASES = [
+        "fufu", "image compare", "compare", "before after", "blend", "mix", "blend modes",
+        "图像对比", "对比", "混合", "仅查看",
+    ]
+
+    # 基准语言用英文；中文在 locales/zh/nodeDefs.json 里
+    DESCRIPTION = (
+        "View-only version of Image Blend Comparer: same live preview and the same blend maths,\n"
+        "with just one output and one save button.\n"
+        "1) output      -- image: the full blended image (A and B mixed by blend_factor / blend_mode);\n"
+        "                  there is no segmented output here.\n"
+        "blend_factor / blend_mode update live in the preview, no queue needed.\n"
+        "Compare: move the mouse over the preview and the divider follows the cursor; click to pin it;\n"
+        "it stays after the cursor leaves.\n"
+        "One button at the bottom writes the blended canvas straight to disk, no Queue needed.\n"
+        "The save location comes from filename_prefix, same rules as the Save Image node:\n"
+        "  ComfyUI        -> output/ComfyUI_00001_.png;\n"
+        "  sub/name       -> output/sub/name_00001_.png;\n"
+        "  absolute paths and paths escaping output are rejected.\n"
+        "The node is freely resizable: the preview follows the node size, B's resolution is shown at the bottom."
+    )
+
+    def blend(self, image_a, image_b, blend_factor, blend_mode,
+              split_lines="[]", output_lines="with_lines", **kwargs):
+        # split_lines / output_lines 只是为前端控件顺序留的参数，这里不参与计算
+        # （没有 segmented 输出，切段没有意义）。其余每一步都和主节点完全相同。
         key = LABEL_TO_KEY.get(blend_mode, "normal")
         alpha = float(min(1.0, max(0.0, float(blend_factor))))
 
@@ -320,22 +454,24 @@ class ImageBlendComparer:
         a = _match_batch(image_a, n)
         b = _match_batch(b, n)
 
-        arr_a = a[..., :3].to(torch.float32).cpu().numpy()
-        arr_b = b[..., :3].to(torch.float32).cpu().numpy()
-        if arr_a.shape[-1] == 1:
-            arr_a = np.repeat(arr_a, 3, axis=-1)
-        if arr_b.shape[-1] == 1:
-            arr_b = np.repeat(arr_b, 3, axis=-1)
+        # 只分配混合结果这一块缓冲：主节点还有一个等大的 seg，这里不需要
+        full = np.empty((n, h, w, 3), dtype=np.float32)
 
-        blended = _blend(arr_a, arr_b, key)
-        full = np.clip(arr_a * (1.0 - alpha) + blended * alpha, 0.0, 1.0)
-        seg = _apply_split(full, arr_a, _parse_lines(split_lines))
+        for i in range(n):
+            arr_a = a[i:i + 1, ..., :3].to(torch.float32).cpu().numpy()
+            arr_b = b[i:i + 1, ..., :3].to(torch.float32).cpu().numpy()
+            if arr_a.shape[-1] == 1:
+                arr_a = np.repeat(arr_a, 3, axis=-1)
+            if arr_b.shape[-1] == 1:
+                arr_b = np.repeat(arr_b, 3, axis=-1)
+
+            blended = _blend(arr_a, arr_b, key)
+            full[i] = np.clip(arr_a * (1.0 - alpha) + blended * alpha, 0.0, 1.0)[0]
 
         full_t = torch.from_numpy(full).to(dtype=a.dtype, device=a.device)
-        seg_t = torch.from_numpy(seg).to(dtype=a.dtype, device=a.device)
 
         ui = {
             "a_image": [_save_preview(a[0], "a")],
             "b_image": [_save_preview(b[0], "b")],
         }
-        return {"ui": ui, "result": (full_t, seg_t)}
+        return {"ui": ui, "result": (full_t,)}
