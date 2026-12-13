@@ -62,6 +62,11 @@
 - **存盘不排队**：底部按钮直接把画面写成 PNG；PNG 内嵌 workflow，拖回 ComfyUI 能还原整张图。
 - **中英双语**：跟随 ComfyUI 语言设置自动切换。
 
+## 一些演示
+| <img width="420" height="500" alt="PixPin_2026-12-13_21-02-09" src="https://github.com/user-attachments/assets/0871b5e7-f4e4-44a7-8b05-03c59ea8a005" />| <img width="420" height="500" alt="PixPin_2026-12-13_21-04-23" src="https://github.com/user-attachments/assets/18226e84-a99f-4795-a3df-b1e1528da2d7" /> | <img width="420" height="500" alt="PixPin_2026-12-13_21-07-48" src="https://github.com/user-attachments/assets/6ade47e6-1a5c-4089-a9aa-9a719d1985e0" /> |
+| :---: | :---: | :---: |
+| 隐藏滑块调透明度 | 单击钉住分割线 | 编辑多条分割线 |
+
 ## 安装以及使用
 
 ```bash
