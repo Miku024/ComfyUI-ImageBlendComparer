@@ -400,9 +400,12 @@ class ImageBlendComparerViewer(ImageBlendComparer):
     """「图像混合对比（仅查看）」：同一个混合，但只有 image 一个输出。
 
     和主节点的差别只有三处，都只做减法：
-      1) 没有 segmented 输出 —— 没有下游要切段图，画布上的分割线纯粹是看对比用的；
+      1) 没有 segmented 输出 —— 没有下游要切段图；
       2) 没有「保存混合分割图像」按钮 —— 前端只画一个保存按钮；
-      3) 没有编辑分割线 —— 浮线跟着鼠标、单击固定，钉下来的线只为看着方便。
+      3) 没有分割线对比，也没有「编辑分割线」—— 预览就是整幅混合结果。
+    调透明度可以用滑轨那一行，也可以把光标放在图片外侧的窄留白上滚，视线不用离开图片
+    （宽度默认 5 像素，存在 node.properties.wheel_band_px，可按像素改，0 = 关闭）；
+    图片内部的滚轮仍然归画布缩放。
     混合公式和预览链路与主节点共用同一份实现，结果逐位一致（有测试对比过）。
     """
 
@@ -430,8 +433,8 @@ class ImageBlendComparerViewer(ImageBlendComparer):
         "1) output      -- image: the full blended image (A and B mixed by blend_factor / blend_mode);\n"
         "                  there is no segmented output here.\n"
         "blend_factor / blend_mode update live in the preview, no queue needed.\n"
-        "Compare: move the mouse over the preview and the divider follows the cursor; click to pin it;\n"
-        "it stays after the cursor leaves.\n"
+        "Blend strength: scroll over the blend_factor slider row, or over the thin margin just\n"
+        "outside the image (5px by default; node property wheel_band_px, 0 disables it).\n"
         "One button at the bottom writes the blended canvas straight to disk, no Queue needed.\n"
         "The save location comes from filename_prefix, same rules as the Save Image node:\n"
         "  ComfyUI        -> output/ComfyUI_00001_.png;\n"

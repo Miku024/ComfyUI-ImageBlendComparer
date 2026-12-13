@@ -50,6 +50,10 @@ const SAVE_GAP = 260;   // 两个入口（widget.mouse / onMouseDown）双触发
 
 const PREFIX_PROP = "filename_prefix";  // 保存路径存在 node.properties 里
 const PREFIX_DEFAULT = "ComfyUI";       // 路径为空时的兜底值
+// 图片外侧那圈滚轮判定区的宽度（屏幕像素），也存 node.properties，方便日后按像素调；
+// 0 = 关掉这一圈（只留滑轨行），不要写负数。
+const BAND_PROP = "wheel_band_px";
+const BAND_MAX = 64;      // 上限，防止误写一个巨大值把整块节点都变成判定区
 const RESIZE_GRAB = 20;   // 右下角缩放判定范围（框架原生 resizeHandleSize = 15）
 const MIN_W = 240;
 const MIN_H = 300;
@@ -57,6 +61,13 @@ const MIN_H = 300;
 const ROT_STEP = 5;       // 滚轮每格旋转角度（度）
 const HIT_PX = 6;         // 命中已有分割线的像素距离
 const LIVE_GAP = 6;       // 固定一条线后，鼠标要移动多远浮动线才重新出现
+const WHEEL_BAND_PX = 5;  // 图片外侧滚轮环的默认宽度（像素，存 properties 后可改）
+
+// 画布缩放：图片矩形是节点局部单位，判断「几个屏幕像素」要折算成局部单位
+function canvasScale() {
+  const s = Number(app && app.canvas && app.canvas.ds && app.canvas.ds.scale);
+  return Number.isFinite(s) && s > 0 ? s : 1;
+}
 
 // 后端执行完回传的图片信息 → 可以 <img src> 的地址
 function viewUrl(info) {
@@ -396,6 +407,17 @@ app.registerExtension({
         node.properties[LINE_ALPHA_PROP] = readLineAlpha();
       };
 
+      // 滚轮环宽度也进 properties：默认 5，用户可以按像素改（0 = 关掉这一圈）。
+      // 只在缺失 / 非法时才补，别把人手动调的值冲掉。
+      const ensureBandProp = () => {
+        if (!node.properties) node.properties = {};
+        const raw = node.properties[BAND_PROP];
+        const v = Number(raw);
+        if (raw === undefined || raw === null || raw === "" || !Number.isFinite(v) || v < 0) {
+          writeProp(BAND_PROP, WHEEL_BAND_PX);
+        }
+      };
+
       // 右键菜单多一项，省得去翻属性面板在哪
       const origExtraMenu = node.getExtraMenuOptions;
       node.getExtraMenuOptions = function (canvas) {
@@ -513,6 +535,28 @@ app.registerExtension({
         if (w._ibcModeLabel) return;
         w._ibcModeLabel = true;
         w.options.getOptionLabel = (v) => modeLabel(modeKey(v));
+      };
+
+      // 悬停提示只保留在节点上（标题区 / 描述），参数控件一律不出提示。
+      // 前端 NodeTooltip 的取值是 `widget.tooltip ?? nodeDef.inputs[name].tooltip`，
+      // 用 `??` 而不是 `||`，所以这里把 widget.tooltip 定义成空字符串就能拦住整条链路：
+      // showTooltip('') 直接 return，既不会回落到后端写的参数说明，也不会盖住下面一行控件。
+      // 不能用直接赋值 —— 有的 widget 的 tooltip 是只有 getter 的访问器（例如保存按钮那行
+      // 返回 tx("saveHint")），严格模式下赋值会抛 TypeError。
+      const silenceWidgetTooltips = () => {
+        for (const w of node.widgets || []) {
+          if (!w) continue;
+          try {
+            Object.defineProperty(w, "tooltip", {
+              configurable: true,
+              enumerable: true,
+              get() { return ""; },
+              set() {},
+            });
+          } catch (e) {
+            // 真的定义不上就算了，最多是某个控件还带着悬停提示，不影响功能
+          }
+        }
       };
 
       // 画布上的标题加 fufu 前缀，两个节点一眼就能找到。
@@ -943,6 +987,9 @@ app.registerExtension({
         // 右下角：直接放行，让框架按 findResizeDirection 的结果去缩放
         if (inGrabCorner(pos)) return false;
 
+        // 仅查看版没有分割线：图片区域不接管点击，交给框架正常选中 / 拖动节点
+        if (isViewer) return false;
+
         const bx = boxOf();
         if (!bx || !insideBox(pos, bx.f)) return false;
 
@@ -981,6 +1028,9 @@ app.registerExtension({
       };
 
       node.onMouseMove = function (e, pos) {
+        // 仅查看版没有分割线，光标在图片上不需要任何跟随 / 固定逻辑
+        if (isViewer) return false;
+
         // 缩放进行中：框架在改尺寸，别再动线，也别抢光标
         if (inGrabCorner(pos)) return false;
 
@@ -1054,46 +1104,94 @@ app.registerExtension({
         return w;
       };
 
-      // 编辑模式下滚轮只旋转「还没固定」的浮动线。
-      // 光标压在已有线上时（那条线显示红色）滚轮不做事——已固定的线只能点击删除，
-      // 返回 false 让事件继续走，画布照常缩放。
+      // 环宽从 node.properties 读，缺省回落到默认值。改属性立刻生效，不用重建节点。
+      const readBandPx = () => {
+        const raw = node.properties ? node.properties[BAND_PROP] : undefined;
+        if (raw === undefined || raw === null || raw === "") return WHEEL_BAND_PX;
+        const v = Number(raw);
+        if (!Number.isFinite(v) || v < 0) return WHEEL_BAND_PX;
+        return Math.min(v, BAND_MAX);
+      };
+
+      // 图片外侧那一圈「滚轮带」：宽度按屏幕像素算（readBandPx），换算成节点局部单位
+      // 要除以画布缩放。四边各自裁到节点边框为止 —— 图片贴边的那一侧外扩量自然变成 0，
+      // 也就等于「这块留白不存在就不启用」，和节点/图片尺寸无所谓。
+      const bandHit = (local, f) => {
+        if (!f) return false;
+        if (insideBox(local, f)) return false;    // 图片内部不算，滚轮留给画布缩放
+        const px = readBandPx();
+        if (px <= 0) return false;                // 0 = 关闭这一圈
+        const want = px / canvasScale();
+        const l = Math.min(want, Math.max(0, f.x));
+        const t = Math.min(want, Math.max(0, f.y));
+        const r = Math.min(want, Math.max(0, node.size[0] - (f.x + f.w)));
+        const b = Math.min(want, Math.max(0, node.size[1] - (f.y + f.h)));
+        if (l <= 0 && t <= 0 && r <= 0 && b <= 0) return false;
+        return (
+          local[0] >= f.x - l && local[0] <= f.x + f.w + r &&
+          local[1] >= f.y - t && local[1] <= f.y + f.h + b
+        );
+      };
+
+      // 把 blend_factor 按格微调（一格 = widget 自己的 step，默认 0.01；Shift 一次走 5 格）。
+      // 返回 true 表示值确实变了。
+      const nudgeFactor = (fw, dir, mult) => {
+        const opt = fw.options || {};
+        const min = Number.isFinite(Number(opt.min)) ? Number(opt.min) : 0;
+        const max = Number.isFinite(Number(opt.max)) ? Number(opt.max) : 1;
+        const stp = Number(opt.step) > 0 ? Number(opt.step) : 0.01;
+        const prev = Number(fw.value);
+        let next = prev + dir * stp * mult;
+        next = Math.min(max, Math.max(min, Math.round(next / stp) * stp));
+        next = Number(next.toFixed(4));
+        if (next === prev) return false;
+
+        fw.value = next;
+        // 两条通知都发：widget.callback 给监听 widget 的扩展，
+        // node.onWidgetChanged 给用新版 API 的前端 / 别的插件。
+        if (typeof fw.callback === "function") fw.callback(next, app.canvas, node, [0, 0]);
+        if (typeof node.onWidgetChanged === "function") {
+          try {
+            node.onWidgetChanged(fw.name, next, prev, fw);
+          } catch (err) {
+            // 第三方实现抛错不该影响滚轮本身
+          }
+        }
+        node.setDirtyCanvas(true, true);
+        return true;
+      };
+
+      // 滚轮做三件事：滑轨行微调 blend_factor、图片外侧窄环微调 blend_factor、
+      // 编辑模式下旋转浮动线。光标压在已有线上时（那条线显示红色）滚轮不做事 ——
+      // 已固定的线只能点击删除，返回 false 让事件继续走，画布照常缩放。
       node._ibcWheel = function (e, graphPos) {
         const local = [graphPos[0] - node.pos[0], graphPos[1] - node.pos[1]];
 
         // 光标压在 blend_factor 那一行（截图里那条滑轨）→ 滚轮微调数值，不用去拖那个小圆点。
-        // 一格 = widget 自己的 step（默认 0.01），按住 Shift 一次走 5 格。
         const fw = factorRowHit(local);
         if (fw) {
           const dy0 = (e && (e.deltaY || e.detail)) || 0;
           if (!dy0) return true;
-          const opt = fw.options || {};
-          const min = Number.isFinite(Number(opt.min)) ? Number(opt.min) : 0;
-          const max = Number.isFinite(Number(opt.max)) ? Number(opt.max) : 1;
-          const stp = Number(opt.step) > 0 ? Number(opt.step) : 0.01;
-          const dir = dy0 < 0 ? 1 : -1;
-          const mult = e && e.shiftKey ? 5 : 1;
-          const prev = Number(fw.value);
-          let next = prev + dir * stp * mult;
-          next = Math.min(max, Math.max(min, Math.round(next / stp) * stp));
-          next = Number(next.toFixed(4));
-          if (next !== prev) {
-            fw.value = next;
-            // 两条通知都发：widget.callback 给监听 widget 的扩展，
-            // node.onWidgetChanged 给用新版 API 的前端 / 别的插件。
-            if (typeof fw.callback === "function") fw.callback(next, app.canvas, node, [0, 0]);
-            if (typeof node.onWidgetChanged === "function") {
-              try {
-                node.onWidgetChanged(fw.name, next, prev, fw);
-              } catch (err) {
-                // 第三方实现抛错不该影响滚轮本身
-              }
-            }
-            node.setDirtyCanvas(true, true);
-          }
+          nudgeFactor(fw, dy0 < 0 ? 1 : -1, e && e.shiftKey ? 5 : 1);
           return true;   // 吃掉滚轮，别让画布跟着缩放
         }
 
-        if (!st.edit) return false;
+        // 非编辑模式（含仅查看版）：图片外侧那圈留白也认滚轮，视线在图上时不用再跑上去瞄滑轨。
+        // 编辑模式不走这条 —— 那里的滚轮要留给「旋转浮动线」。
+        // 右下角是缩放抓手，先让出去，免得想拖尺寸结果改了数值。
+        if (!st.edit) {
+          const fb = boxOf();
+          if (fb && !inGrabCorner(local) && bandHit(local, fb.f)) {
+            const dyb = (e && (e.deltaY || e.detail)) || 0;
+            if (!dyb) return true;
+            const bw = (node.widgets || []).find((x) => x && x.name === "blend_factor");
+            if (!bw) return false;
+            nudgeFactor(bw, dyb < 0 ? 1 : -1, e && e.shiftKey ? 5 : 1);
+            return true;   // 同样吃掉滚轮
+          }
+          return false;
+        }
+
         const bx = boxOf();
         if (!bx) return false;
 
@@ -1115,6 +1213,7 @@ app.registerExtension({
       };
 
       node.onMouseLeave = function () {
+        if (isViewer) return;   // 没有浮动线要收
         // 光标交给框架：它每次 mousemove 都会按 resizeDirection / 悬停对象重算
         // 离开节点 → 固定住的线保留，下次移入再解除固定
         leaveImage();
@@ -1128,12 +1227,14 @@ app.registerExtension({
       if (!isViewer) installEditButton();   // 仅查看版没有编辑分割线这一行
       ensurePrefix();
       ensureLineStyleProps();
-      bindLines();
+      ensureBandProp();
+      if (!isViewer) bindLines();           // 仅查看版没有分割线，不加载也不写回线集合
       stripLegacyStyleProps();
       normalizeFactorLabel();
       localizeModeWidget();
       fixOutputLines();
       ensureTitle();
+      silenceWidgetTooltips();   // 必须放在最后：installWidget / installEditButton 建的 widget 也要覆盖到
 
       // 上一版还有个 preview_mode 参数（对比 / 混合两个按钮），现在整块删掉了。
       // 旧工作流存的 widgets_values 是 [factor, mode, preview_mode, split_lines, output_lines]，
@@ -1197,12 +1298,14 @@ app.registerExtension({
         if (!isViewer) installEditButton();
         ensurePrefix();
         ensureLineStyleProps();
-        bindLines();
+        ensureBandProp();
+        if (!isViewer) bindLines();
         stripLegacyStyleProps();
         normalizeFactorLabel();
         localizeModeWidget();
         fixOutputLines();
         ensureTitle();
+        silenceWidgetTooltips();   // configure 后 widget 可能被重建，钩子会丢，这里补上
         resetLive();
         node.setDirtyCanvas(true, true);
         return out;
@@ -1283,10 +1386,14 @@ app.registerExtension({
       const f = this._ibcFit(r, A.naturalWidth, A.naturalHeight);
 
       // -------------------------------------------------- 收集线
+      // 仅查看版不做分割线对比：这里恒为空集，paintSegmented 收到空线集就整幅叠加，
+      // 预览就是纯粹的混合结果（和它唯一的 image 输出一致），下面画线那一段也自动跳过。
       const list = [];
-      st.lines.forEach((l, i) => list.push({ x: l.x, ang: l.ang, live: false, idx: i }));
-      if (st.live.on) {
-        list.push({ x: st.live.x, ang: st.live.ang, live: true, pinned: st.live.pinned });
+      if (!isViewer) {
+        st.lines.forEach((l, i) => list.push({ x: l.x, ang: l.ang, live: false, idx: i }));
+        if (st.live.on) {
+          list.push({ x: st.live.x, ang: st.live.ang, live: true, pinned: st.live.pinned });
+        }
       }
 
       const items = list.map((l) => ({ l, g: lineGeom(l, f) }));
