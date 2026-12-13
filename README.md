@@ -6,10 +6,25 @@
 
 ## 两个节点
 
-- 💡 **fufu Image Blend Comparer (View Only)**&#8203; —— 图像混合 + 旁路存图：`blend_factor` / `blend_mode` 实时生效，底部按钮直接把画面写成 PNG，不经过队列。
-- 💡 **fufu Image Blend Comparer** —— 在它基础上加「编辑分割线」：任意条、任意角度的分割线把画面切成奇偶段，交替显示原图 / 混合结果。可以快速实现以下效果：
+- 💡 **fufu Image Blend Comparer (View Only)**&#8203;&#8203; —— 图像混合 + 旁路存图：`blend_factor` / `blend_mode` 实时生效，底部按钮直接把画面写成 PNG，不经过队列。
+- 💡 **fufu Image Blend Comparer** —— 在它基础上加「编辑分割线」：任意条、任意角度的分割线把画面切成奇偶段，交替显示原图 / 混合结果。点「编辑分割线」进入编辑模式后可加线、改角度，`blend_factor` 停在 30%~70% 还会出现半透明的过渡层次。
 
-<img width="200" alt="分割线切段效果" src="https://github.com/user-attachments/assets/a0405f75-5215-44a1-b4ef-f04656cc3153" />
+可以应用在：
+
+| 效果 | 怎么调 |
+| --- | --- |
+| 服装造型 | 穿与未穿同框，看版型与覆盖范围 |
+| 局部重绘 | 原图 vs inpaint，斜切看接缝是否自然 |
+| 超分 / 高清 | 低清 vs 高清交替，看细节提升是否均匀 |
+| 模型 / LoRA / seed | 斜线一次覆盖脸、手、背景 |
+| 妆造 / 材质 | 上妆前后、光面与绒面、A 色与 B 色 |
+| 艺术创作 | 一半现实一半幻想 |
+
+例如：
+
+<img width="250" alt="分割线切段效果" src="https://github.com/user-attachments/assets/a0405f75-5215-44a1-b4ef-f04656cc3153" />
+
+
 
 > ⚠️ **必须关闭 Nodes 2.0（Modern Node Design）**&#8203;。本节点用 canvas 自绘，新版渲染不执行自绘代码，开着会看到空白预览区。
 >
@@ -51,8 +66,10 @@
 
 ```bash
 cd ComfyUI/custom_nodes
+```
+```bash
 git clone https://github.com/Miku024/ComfyUI-ImageBlendComparer.git
-
+```
 进入ComfyUI
 节点库里搜 `fufu` 一般就能找到两个节点
 
