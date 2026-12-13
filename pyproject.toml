@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-imageblendcomparer"
+description = "Live image blending with editable split-line compare for ComfyUI"
+version = "0.1.0"
+license = { file = "LICENSE" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Miku024/ComfyUI-ImageBlendComparer"
+
+[tool.comfy]
+PublisherId = "miku024"
+DisplayName = "fufu Image Blend Comparer"
+
